@@ -1,7 +1,25 @@
 #---------------------------------------------------------
-# Code::Blocks 编译产物(约 19MB, 每次编译重新生成)
+# Code::Blocks 编译产物。不能整目录忽略 Output/，否则 git 不会进入
+# 子目录，xmaker 的输入（*.xm、ui/、res/、header.bin 等）无法再被跟踪。
 #---------------------------------------------------------
-projects/*/Output/
+projects/*/Output/*
+!projects/*/Output/bin/
+
+projects/*/Output/bin/*
+!projects/*/Output/bin/*.xm
+!projects/*/Output/bin/*.bat
+!projects/*/Output/bin/*.eqproj
+!projects/*/Output/bin/header.bin
+!projects/*/Output/bin/updater.bin
+!projects/*/Output/bin/unpack.bin
+!projects/*/Output/bin/ui/
+!projects/*/Output/bin/res/
+!projects/*/Output/bin/ui_external/
+!projects/*/Output/bin/Settings/
+!projects/*/Output/bin/ui/**
+!projects/*/Output/bin/res/**
+!projects/*/Output/bin/ui_external/**
+!projects/*/Output/bin/Settings/**
 
 # Code::Blocks 缓存 / 窗口布局(每台机器不一样)
 *.depend
