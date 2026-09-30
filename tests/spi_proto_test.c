@@ -190,12 +190,83 @@ static void test_pub(void)
            err == SPI_ERR_PARAM, "quote rejected");
 }
 
+static void test_urc(void)
+{
+    uint8_t buf[64];
+    uint16_t n = 99;
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,2,\"world\",5,5,12345",
+                                buf, sizeof buf, &n) == 0, "manual publish");
+    expect(n == 5 && memcmp(buf, "12345", 5) == 0, "manual payload 12345");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"t\",5,5,a,b,c",
+                                buf, sizeof buf, &n) == 0, "commas in payload");
+    expect(n == 5 && memcmp(buf, "a,b,c", 5) == 0, "comma payload not last-comma");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"t\",9,9,a,b,\"c,d\"",
+                                buf, sizeof buf, &n) == 0, "quotes and commas");
+    expect(n == 9 && memcmp(buf, "a,b,\"c,d\"", 9) == 0, "quoted comma payload kept");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"t\",6,6,a\"b,c\"",
+                                buf, sizeof buf, &n) == 0, "quotes in payload");
+    expect(n == 6 && memcmp(buf, "a\"b,c\"", 6) == 0, "quote payload kept");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"a,b\",5,5,hello",
+                                buf, sizeof buf, &n) == 0, "comma inside topic");
+    expect(n == 5 && memcmp(buf, "hello", 5) == 0, "topic commas skipped");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"a\\\"b\",3,3,xyz",
+                                buf, sizeof buf, &n) == 0, "escaped quote in topic");
+    expect(n == 3 && memcmp(buf, "xyz", 3) == 0, "topic escape does not end the string");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"t\",6,5,12,345",
+                                buf, sizeof buf, &n) == 0, "payload_len cuts");
+    expect(n == 5 && memcmp(buf, "12,34", 5) == 0, "length wins over trailing comma");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"t\",10,10,abc",
+                                buf, sizeof buf, &n) == 0, "short line");
+    expect(n == 3 && memcmp(buf, "abc", 3) == 0, "truncated to bytes present");
+
+    n = 7;
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"t\",0,0,",
+                                buf, sizeof buf, &n) == 0 && n == 0, "empty payload");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\", 0, 2, \"world\", 5, 5,12345",
+                                buf, sizeof buf, &n) == 0, "spaces around fields");
+    expect(n == 5 && memcmp(buf, "12345", 5) == 0, "spaced manual example");
+
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"conn\",0,0", buf, sizeof buf, &n) != 0,
+           "conn ignored");
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"suback\",0,1,0", buf, sizeof buf, &n) != 0,
+           "suback ignored");
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"pubnmi\",0,1,10", buf, sizeof buf, &n) != 0,
+           "pubnmi ignored");
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"drop\",0,4", buf, sizeof buf, &n) != 0,
+           "drop ignored");
+    expect(spi_mqtt_urc_publish("OK", buf, sizeof buf, &n) != 0, "not a urc");
+    expect(spi_mqtt_urc_publish("+MQTTURC: \"publish\",0,1,\"t\",5",
+                                buf, sizeof buf, &n) != 0, "missing payload_len rejected");
+
+    {
+        char line[160];
+        int base;
+
+        strcpy(line, "+MQTTURC: \"publish\",0,1,\"t\",60,60,");
+        base = (int)strlen(line);
+        memset(line + base, 'A', 60);
+        line[base + 60] = 0;
+        expect(spi_mqtt_urc_publish(line, buf, 54, &n) == 0 && n == 54, "capped at 54");
+        expect(buf[0] == 'A' && buf[53] == 'A', "cap keeps the leading payload");
+    }
+}
+
 int main(void)
 {
     test_crc();
     test_roundtrip();
     test_bulk();
     test_pub();
+    test_urc();
     if (g_fails) {
         fprintf(stderr, "%d failed\n", g_fails);
         return 1;

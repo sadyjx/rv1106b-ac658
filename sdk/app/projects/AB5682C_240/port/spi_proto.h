@@ -101,4 +101,11 @@ int spi_pub_parse(const uint8_t *data, uint16_t len,
                   const uint8_t **payload, uint16_t *payload_len,
                   uint8_t *err);
 
+// ML307Y MQTT 手册 V6.8.6 §3.9：
+//   +MQTTURC: "publish",<connect_id>,<mid>,<topic>,<total_len>,<payload_len>,<payload>
+// topic 是引号字符串。payload 从 payload_len 后面那个逗号起，按 payload_len 取原始字节，
+// 不再按逗号切。拷贝长度为 min(payload_len, 行内剩余, cap)。
+// 返回 0：这是一条 publish URC（out_len 可为 0）。返回 -1：不是 publish，或头部不完整。
+int spi_mqtt_urc_publish(const char *line, uint8_t *out, uint16_t cap, uint16_t *out_len);
+
 #endif

@@ -316,3 +316,105 @@ int spi_pub_parse(const uint8_t *data, uint16_t len,
     }
     return 0;
 }
+
+static const char *urc_skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t')
+        p++;
+    return p;
+}
+
+static int urc_u32(const char **pp, uint32_t *out)
+{
+    const char *p = urc_skip_ws(*pp);
+    uint32_t v = 0;
+
+    if (*p < '0' || *p > '9')
+        return -1;
+    while (*p >= '0' && *p <= '9') {
+        if (v > 429496729u || (v == 429496729u && *p > '5'))
+            return -1;
+        v = v * 10u + (uint32_t)(*p - '0');
+        p++;
+    }
+    *out = v;
+    *pp = p;
+    return 0;
+}
+
+static int urc_comma(const char **pp)
+{
+    const char *p = urc_skip_ws(*pp);
+
+    if (*p != ',')
+        return -1;
+    *pp = p + 1;
+    return 0;
+}
+
+int spi_mqtt_urc_publish(const char *line, uint8_t *out, uint16_t cap, uint16_t *out_len)
+{
+    const char *p;
+    const char *payload;
+    uint32_t payload_len;
+    uint32_t ignored;
+    uint32_t avail;
+    uint16_t n;
+
+    if (!out_len)
+        return -1;
+    *out_len = 0;
+    if (!line)
+        return -1;
+
+    p = strstr(line, "+MQTTURC:");
+    if (!p)
+        return -1;
+    p += 9;
+    p = urc_skip_ws(p);
+    if (*p != '"')
+        return -1;
+    p++;
+    if (strncmp(p, "publish\"", 8) != 0)
+        return -1;
+    p += 8;
+    if (urc_comma(&p) != 0 || urc_u32(&p, &ignored) != 0)
+        return -1;
+    if (urc_comma(&p) != 0 || urc_u32(&p, &ignored) != 0)
+        return -1;
+    if (urc_comma(&p) != 0)
+        return -1;
+    p = urc_skip_ws(p);
+    if (*p != '"')
+        return -1;
+    p++;
+    while (*p != '\0' && *p != '"') {
+        if (*p == '\\' && p[1] != '\0')
+            p += 2;
+        else
+            p++;
+    }
+    if (*p != '"')
+        return -1;
+    p++;
+    if (urc_comma(&p) != 0 || urc_u32(&p, &ignored) != 0)
+        return -1;
+    if (urc_comma(&p) != 0 || urc_u32(&p, &payload_len) != 0)
+        return -1;
+    if (urc_comma(&p) != 0)
+        return -1;
+
+    payload = p;
+    avail = 0;
+    while (payload[avail] != '\0' && avail < payload_len)
+        avail++;
+    if (avail > cap)
+        avail = cap;
+    n = (uint16_t)avail;
+    if (n > 0 && !out)
+        return -1;
+    if (n)
+        memcpy(out, payload, n);
+    *out_len = n;
+    return 0;
+}

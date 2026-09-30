@@ -7,7 +7,7 @@ RV1106 做主机，AB5682C（本仓库）做 SPI1 从机。一次 CS 拉低是�
 - `1`（默认）：本文的正式协议
 - `0`：原来的演示。MISO 循环 `A1 B2 C3 D4`，最新一帧仍按 `n= f= l= <hex>` 发到 `watch/ab5682c/data`
 
-主机侧编解码在 RV1106 仓库 `feat/ac658-spi` 的 `project/src/ac658_frame.*`。魔数、版本、命令号、CRC、BULK 头和本文件一致。主机目前只发 PING，还没有 PUB 布局和错误码。
+主机侧编解码在 RV1106 仓库 `feat/ac658-spi` 的 `project/src/ac658_frame.*`。魔数、版本、命令号、CRC、BULK 头、PUB 布局、错误码和 STATUS 字段和本文件一致。对照的主机提交是 `cc7a203`。
 
 ## 接线
 
@@ -85,6 +85,8 @@ topic 和 payload 只能是可打印 ASCII（`0x20..0x7E`），并且不能含 `
 
 SPI 回复只表示从机收下了，不等于 broker 已经确认。模块没连上时先排队，连上后由原来的状态机发出，两条之间至少 300 ms。队列里同时只放一条。
 
+主机 PUB 限速：两条之间至少 350 ms。收到 BUSY 时按约 100 ms 退避重发，作为兜底。PING 和 STATUS 不受这条限速。
+
 ## BULK
 
 载荷前 6 字节：
@@ -114,7 +116,7 @@ SPI 回复只表示从机收下了，不等于 broker 已经确认。模块没�
 | 2 | CSQ rssi，0..31 或 99；还没查过是 `0xFF` |
 | 3 | CSQ ber；还没查过是 `0xFF` |
 | 4..5 | 通过校验的帧数，`uint16` 大端，饱和在 65535 |
-| 6..7 | 短帧或超长帧 |
+| 6..7 | 短帧或超长帧（主机源码成员名是 `frames_size`，读的仍是这两字节） |
 | 8..9 | CRC 错 |
 | 10..11 | 魔数 / 版本 / 长度错 |
 | 12..13 | 分片作废、下行队列满等丢弃 |
@@ -127,10 +129,18 @@ SPI 回复只表示从机收下了，不等于 broker 已经确认。模块没�
 
 CFG 先占位：最多留下 16 字节，不写进模块。回复 `CFG|0x80`，两字节：`0` 表示没有应用到模块，第二字节是实际留下的长度。
 
-DOWN：连上 MQTT 后从机订 `watch/ab5682c/down`（QoS 0）。收到 `+MQTTURC` 且行里有 `"publish"` 时，取**最后一个逗号后面**的内容，最多 54 字节，放进深度为 2 的队列，并拉高 PHY_INT。主机发 DOWN，回复在**下一次**事务里；有数据时载荷就是这段字节，没有时长度 0。解析层单行只有 128 字节，载荷里如果再有逗号，这里只能拿到最后一段。这条要在模块上对一下真实 URC 再定。
+DOWN：连上 MQTT 后从机订 `watch/ab5682c/down`（QoS 0）。ML307Y《MQTT 手册》V6.8.6 §3.9 的接收消息 URC 是：
+
+```text
++MQTTURC: "publish",<connect_id>,<mid>,<topic>,<total_len>,<payload_len>,<payload>
+```
+
+`<topic>` 是引号字符串，里面的逗号不算字段分隔。`<total_len>` 是整条负载的长度，`<payload_len>` 是这一条 URC 里负载的长度，`<payload>` 是 `payload_len` 后面那个逗号之后的原始字节，按 `payload_len` 截取，逗号和引号都留在载荷里。手册示例：`+MQTTURC: "publish",0,2,"world",5,5,12345`。`conn`、`suback`、`pubnmi`、`drop` 以及其它命令标识忽略。`payload_len` 为 0 不入队。拷进队列时最多 54 字节；行比 `payload_len` 短时只拷行里剩下的字节。解析层单行 128 字节。手册注明 ML307Y 上 topic 加消息超过 512 字节会把这条 URC 分包，`payload_len` 只是这一包的长度，从机不把多包拼回去。收下后放进深度为 2 的队列，并拉高 PHY_INT。主机发 DOWN，回复在**下一次**事务里；有数据时载荷就是这段字节，没有时长度 0。
 
 ## 和主机实现的差别
 
-- 帧头、CRC、命令号、BULK 6 字节头与 `ac658_frame` 相同，单测用了同一组向量（`"123456789"` → `0x29B1`，PING 序号 `0x1234` 载荷 `10 20 30`，100 字节分成 48+48+4）。
-- 主机的 `ReassembleBulk` 见到重复序号直接失败。从机是边收边拼：内容相同的重复片忽略，内容不同才失败。
-- 主机还没有 PUB 的 topic/payload 布局、`0xFF` 错误帧、STATUS 字段和 PHY 脚号。那些按本文件执行。
+对照 RV1106 仓库 `feat/ac658-spi` 提交 `cc7a203`（只读，未改那个仓库）。帧头、CRC、命令号、BULK 6 字节头与 `ac658_frame` 相同，单测用了同一组向量（`"123456789"` → `0x29B1`，PING 序号 `0x1234` 载荷 `10 20 30`，100 字节分成 48+48+4）。
+
+- PUB 的 topic/payload 布局、`0xFF` 帧的 `data[0]` 错误码（1 BAD_CMD、2 BAD_LEN、3 BUSY、4 BULK、5 TOO_BIG、6 PARAM）以及 STATUS 的 16 字节顺序、宽度和大端，和主机 `ParseStatus` / `ErrorName` 一致。主机把偏移 6 的成员叫做 `frames_size`，含义仍是短帧或超长帧计数。
+- 主机 `ReassembleBulk` 是整批重组：重复序号直接失败，`msg_id` 或 `count` 不一致也不会从新片重开。从机边收边拼：内容相同的重复片忽略，内容不同才失败；`msg_id` 或 `count` 变了就丢掉未完成的那条。
+- 上文的主机 PUB 限速（两条至少 350 ms，BUSY 退避约 100 ms，PING/STATUS 不限）是本协议对主机的要求。`cc7a203` 仍用 `ac658_interval_ms`（默认 1000 ms，下限 1 ms）限制每一拍，BUSY 要等到下一拍才重发。

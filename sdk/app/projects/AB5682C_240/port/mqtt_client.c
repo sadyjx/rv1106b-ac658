@@ -403,22 +403,11 @@ static void mqtt_csq_parse(const char *line)
 
 static void mqtt_down_capture(const char *line)
 {
-    const char *p;
-    const char *last;
     u8 buf[MQTT_DOWN_CAP];
-    u16 n = 0;
+    uint16_t n = 0;
 
-    if (!line_has(line, "publish"))
+    if (spi_mqtt_urc_publish(line, buf, MQTT_DOWN_CAP, &n) != 0)
         return;
-    last = line;
-    for (p = line; *p != '\0'; p++) {
-        if (*p == ',')
-            last = p + 1;
-    }
-    while (n < (u16)sizeof(buf) && last[n] != '\0') {
-        buf[n] = (u8)last[n];
-        n++;
-    }
     if (n)
         spi_slave_down_push(buf, n);
 }
