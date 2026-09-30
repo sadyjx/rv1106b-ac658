@@ -92,6 +92,15 @@ void mqtt_client_init(void);
 //长度超过 MQTT_PUB_FRAME_LEN 的部分会截掉, 但上报的是**真实长度**、结尾还有 ".." 标记。
 void mqtt_pub_frame(const u8 *buf, u16 len, u32 seq);
 
+#if SPI_PROTO_MODE
+//正式协议发布。from_bulk=1 时 payload 必须保持到发送完成（mqtt_pub_busy 变 0）。
+//返回 1 表示已收下，0 表示上一条还没发出去。
+u8   mqtt_pub_busy(void);
+u8   mqtt_pub_message(const char *topic, const u8 *payload, u16 len, u8 from_bulk);
+//link: 0 boot, 1 sim, 2 reg, 3 pdp, 4 mqtt, 5 up, 6 fail。rssi/ber 未采样时为 0xFF。
+void mqtt_link_status(u8 *link, u8 *mqtt_up, u8 *rssi, u8 *ber);
+#endif
+
 //状态机走一步。主循环每轮调一次。不阻塞、不延时 —— 里面只比 tick。
 void mqtt_task(void);
 

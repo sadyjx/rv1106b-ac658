@@ -105,9 +105,11 @@ static void app_loop(void)
     u32 tick_now;                   //当前 tick(ms)
     u32 hb_last;                    //上一次心跳的时刻
     u32 dly_ms = 0;                 //delay_ms 自累加值 = 调用次数 * APP_LOOP_MS
+#if !SPI_PROTO_MODE
     const u8 *frm_buf;              //spi_slave_frame_take() 给的帧缓冲指针(**不拷贝**, 拿到就用)
     u16       frm_len;              //这一帧的长度; 0 = 这一轮没有新帧
     u32       frm_seq;              //这是从机收到的第几帧(和板上 [SLAVE] 的 tot= 同一个数)
+#endif
 
     //tick 起点。如果只看到这一行、后面的 [HB] 再也不来, 说明 tick 根本没在动
     //(那是 bsp_sys.c 里 sys_set_tmr_enable(1, 1) 那条路的事, 不是这里逻辑的问题)。
@@ -156,10 +158,12 @@ static void app_loop(void)
         //"发了几条 MQTT"; f= 涨得比 n= 快, 快出来的部分就是被覆盖掉的。
         //
         //顺序不能反: 帧是上面 spi_slave_drain() 切出来的, 先 drain 再 take。
+#if !SPI_PROTO_MODE
         frm_len = spi_slave_frame_take(&frm_buf, &frm_seq);
         if (frm_len) {
             mqtt_pub_frame(frm_buf, frm_len, frm_seq);
         }
+#endif
 
         //5) 状态机走一步。发指令、超时、重试都在它自己肚子里, 它自己比 tick。
         mqtt_task();

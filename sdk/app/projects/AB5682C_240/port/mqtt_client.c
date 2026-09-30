@@ -2,6 +2,7 @@
 #include "mqtt_client.h"
 #include "port_uart1.h"
 #include "at_parser.h"
+#include "spi_proto.h"
 
 
 #define MQTT_TOPIC      "watch/ab5682c/data"
@@ -75,7 +76,7 @@ static struct {
     u32  ack_mid;           //回执里的 <mid>, 只为了和模块日志对上
 } mqtt_pub;
 
-
+#if !SPI_PROTO_MODE
 static struct {
     u8   buf[MQTT_PUB_FRAME_LEN];   //帧的**开头一段**(最多 MQTT_PUB_FRAME_LEN 字节)
     u16  n;                         //buf 里实际存了几个(≤ MQTT_PUB_FRAME_LEN)
@@ -85,6 +86,26 @@ static struct {
     bool pending;                   //有新帧还没发出去 —— mqtt_pub_step() 看见它就立刻发
                                     //(这是"从机收到就马上上云"的那个触发信号, 见 mqtt_pub_step)
 } mqtt_frm;
+#endif
+
+#if SPI_PROTO_MODE
+#define MQTT_DOWN_TOPIC     "watch/ab5682c/down"
+#define MQTT_CSQ_MS         10000
+
+static struct {
+    char topic[SPI_TOPIC_MAX + 1];
+    u8   small[SPI_PAYLOAD_MAX];
+    const u8 *ptr;
+    u16  len;
+    volatile u8 pending;
+    u8   from_bulk;
+} mqtt_raw;
+
+static u8  mqtt_sub_sent;
+static u32 mqtt_csq_at;
+static u8  mqtt_rssi = 0xFF;
+static u8  mqtt_ber  = 0xFF;
+#endif
 
 static const char *mqtt_state_name(mqtt_state_t s)
 {
@@ -284,7 +305,157 @@ static void mqtt_pub_ack(const char *line)
     mqtt_pub.ack_mid = mid;
 }
 
+#if SPI_PROTO_MODE
 
+#define MQTT_DOWN_CAP       54
+
+u8 mqtt_pub_busy(void)
+{
+    return mqtt_raw.pending ? 1 : 0;
+}
+
+u8 mqtt_pub_message(const char *topic, const u8 *payload, u16 len, u8 from_bulk)
+{
+    u16 i;
+
+    if (mqtt_raw.pending || !topic)
+        return 0;
+    if (!from_bulk && len > SPI_PAYLOAD_MAX)
+        return 0;
+    if (from_bulk && len > SPI_BULK_MAX)
+        return 0;
+    if (len && !payload)
+        return 0;
+
+    for (i = 0; topic[i] != '\0' && i < SPI_TOPIC_MAX; i++)
+        mqtt_raw.topic[i] = topic[i];
+    if (topic[i] != '\0')
+        return 0;
+    mqtt_raw.topic[i] = '\0';
+
+    if (from_bulk) {
+        mqtt_raw.ptr = payload;
+    } else {
+        if (len)
+            memcpy(mqtt_raw.small, payload, len);
+        mqtt_raw.ptr = mqtt_raw.small;
+    }
+    mqtt_raw.len = len;
+    mqtt_raw.from_bulk = from_bulk;
+    mqtt_raw.pending = 1;
+    return 1;
+}
+
+void mqtt_link_status(u8 *link, u8 *mqtt_up, u8 *rssi, u8 *ber)
+{
+    u8 step = 0;
+
+    switch (mqtt_st.step) {
+    case MS_BOOT:      step = 0; break;
+    case MS_SIM:       step = 1; break;
+    case MS_REG:       step = 2; break;
+    case MS_PDP:       step = 3; break;
+    case MS_MQTTCONN:
+    case MS_MQTTCHECK: step = 4; break;
+    case MS_READY:     step = 5; break;
+    case MS_FAIL:      step = 6; break;
+    default:           step = 0; break;
+    }
+    if (link)
+        *link = step;
+    if (mqtt_up)
+        *mqtt_up = (mqtt_st.step == MS_READY) ? 1 : 0;
+    if (rssi)
+        *rssi = mqtt_rssi;
+    if (ber)
+        *ber = mqtt_ber;
+}
+
+static void mqtt_csq_parse(const char *line)
+{
+    const char *p = find_char(line, ':');
+    u16 rssi = 0;
+    u16 ber = 0;
+
+    if (p == NULL)
+        return;
+    p++;
+    while (*p == ' ')
+        p++;
+    if (*p < '0' || *p > '9')
+        return;
+    while (*p >= '0' && *p <= '9') {
+        rssi = (u16)(rssi * 10 + (u16)(*p - '0'));
+        p++;
+    }
+    if (*p != ',')
+        return;
+    p++;
+    while (*p == ' ')
+        p++;
+    while (*p >= '0' && *p <= '9') {
+        ber = (u16)(ber * 10 + (u16)(*p - '0'));
+        p++;
+    }
+    mqtt_rssi = (rssi > 255) ? 255 : (u8)rssi;
+    mqtt_ber = (ber > 255) ? 255 : (u8)ber;
+}
+
+static void mqtt_down_capture(const char *line)
+{
+    const char *p;
+    const char *last;
+    u8 buf[MQTT_DOWN_CAP];
+    u16 n = 0;
+
+    if (!line_has(line, "publish"))
+        return;
+    last = line;
+    for (p = line; *p != '\0'; p++) {
+        if (*p == ',')
+            last = p + 1;
+    }
+    while (n < (u16)sizeof(buf) && last[n] != '\0') {
+        buf[n] = (u8)last[n];
+        n++;
+    }
+    if (n)
+        spi_slave_down_push(buf, n);
+}
+
+static void mqtt_raw_send(void)
+{
+    char prefix[96];
+    int n;
+    const u8 *payload;
+    u16 len;
+
+    payload = mqtt_raw.ptr;
+    len = mqtt_raw.len;
+    mqtt_raw.pending = 0;
+
+    n = snprintf(prefix, sizeof(prefix),
+                 "AT+MQTTPUB=0,\"%s\",%d,0,0,%u,\"",
+                 mqtt_raw.topic, MQTT_PUB_QOS, (unsigned)len);
+    if (n < 0 || n >= (int)sizeof(prefix)) {
+        APP_LOG_ERR("[MQTT] PUB raw prefix failed\r\n");
+        mqtt_pub.sent_at = co_tick_get();
+        return;
+    }
+
+    APP_LOG("[MQTT] PUB raw topic=%s len=%u\r\n", mqtt_raw.topic, (unsigned)len);
+    uart1_send((const u8 *)prefix, (u16)n);
+    if (len && payload)
+        uart1_send(payload, len);
+    uart1_send_str("\"\r");
+
+    mqtt_pub.sent_at = co_tick_get();
+    mqtt_pub.waiting_ack = true;
+}
+
+#endif
+
+#if !SPI_PROTO_MODE
 static u16 mqtt_hex(const u8 *src, u16 n, char *dst)
 {
     static const char hexd[] = "0123456789abcdef";
@@ -383,6 +554,7 @@ static void mqtt_pub_send(void)
     mqtt_pub.sent_at     = co_tick_get();
     mqtt_pub.waiting_ack = true;
 }
+#endif
 
 
 static void mqtt_pub_step(void)
@@ -404,6 +576,26 @@ static void mqtt_pub_step(void)
         mqtt_pub.waiting_ack = false;
     }
 
+#if SPI_PROTO_MODE
+    if (!mqtt_sub_sent && !mqtt_raw.pending && !mqtt_pub.waiting_ack) {
+        mqtt_send("AT+MQTTSUB=0,\"" MQTT_DOWN_TOPIC "\",0\r");
+        mqtt_sub_sent = 1;
+        mqtt_pub.sent_at = now;
+        mqtt_csq_at = now;
+        return;
+    }
+    if (mqtt_raw.pending) {
+        if ((u32)(now - mqtt_pub.sent_at) < MQTT_PUB_MIN_MS)
+            return;
+        mqtt_raw_send();
+        return;
+    }
+    if (!mqtt_pub.waiting_ack && (u32)(now - mqtt_csq_at) >= MQTT_CSQ_MS) {
+        mqtt_send("AT+CSQ\r");
+        mqtt_csq_at = now;
+    }
+    return;
+#else
     if (mqtt_frm.pending) {
       
         if ((u32)(now - mqtt_pub.sent_at) < MQTT_PUB_MIN_MS) {
@@ -418,6 +610,7 @@ static void mqtt_pub_step(void)
     mqtt_pub.first = false;
 
     mqtt_pub_send();
+#endif
 }
 
 
@@ -470,6 +663,10 @@ static void mqtt_line_handle(at_line_type_t type, const char *line)
 
     case AT_LINE_MQTTURC:
         if (mqtt_st.step != MS_MQTTCONN) {
+#if SPI_PROTO_MODE
+            if (mqtt_st.step == MS_READY)
+                mqtt_down_capture(line);
+#endif
             break;
         }
         mqtt_st.resp_seen = true;
@@ -478,6 +675,12 @@ static void mqtt_line_handle(at_line_type_t type, const char *line)
 
     //"+MQTTSTATE:"(复核那步的) 和 "+MQTTPUB:"(发布回执) 都归到 AT_LINE_MQTT 这一类 ——
     //解析层是按 "+MQTT" 前缀认的, 分不出这俩。所以这一个 case 里要按"现在在哪一步"分开处理。
+    case AT_LINE_CSQ:
+#if SPI_PROTO_MODE
+        mqtt_csq_parse(line);
+#endif
+        break;
+
     case AT_LINE_MQTT:
         if (mqtt_st.step == MS_MQTTCHECK) {
             mqtt_st.resp_seen = true;

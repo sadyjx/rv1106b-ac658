@@ -168,6 +168,19 @@
 //有没有重复值** —— 互不相同说明窗口够, pr 可以按手册推荐留在 0; 出现重复说明窗口紧,
 //改成 1 试。现在先填手册推荐的 0。
 #define SPI_SLAVE_IRQ_PR                0
+//正式协议 / 回显演示。只改这一行：1 = 64 字节正式帧，0 = A1 B2 C3 D4 循环回显。
+#define SPI_PROTO_MODE                  1
+//PHY_INT = PB5，高有效。有待读回复或下行队列非空时拉高，主机开始读这一帧时拉低。
+#define PHY_INT_BIT                     BIT(5)
+#define PHY_INT_HIGH()                  do { GPIOBSET = PHY_INT_BIT; } while (0)
+#define PHY_INT_LOW()                   do { GPIOBCLR = PHY_INT_BIT; } while (0)
+#define PHY_INT_INIT()                  do { GPIOBFEN &= ~PHY_INT_BIT; GPIOBDE |= PHY_INT_BIT; \
+                                             GPIOBDIR &= ~PHY_INT_BIT; PHY_INT_LOW(); } while (0)
+//PHY_RST = PA4。原理图上这是普通 GPIO（U6 脚 22），不是芯片复位脚。输入，低电平软复位。
+#define PHY_RST_BIT                     BIT(4)
+#define PHY_RST_IS_HIGH()               ((GPIOA & PHY_RST_BIT) ? 1 : 0)
+#define PHY_RST_INIT()                  do { GPIOAFEN &= ~PHY_RST_BIT; GPIOADE |= PHY_RST_BIT; \
+                                             GPIOADIR |= PHY_RST_BIT; GPIOAPU |= PHY_RST_BIT; } while (0)
 /*****************************************************************************
  * Module    : 调试日志开关
  *****************************************************************************/

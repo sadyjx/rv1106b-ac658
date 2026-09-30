@@ -261,6 +261,7 @@ OBJS := \
 	Output/obj/projects/AB5682C_240/port/port_key.o \
 	Output/obj/projects/AB5682C_240/port/port_mute.o \
 	Output/obj/projects/AB5682C_240/port/port_spi_master.o \
+	Output/obj/projects/AB5682C_240/port/spi_proto.o \
 	Output/obj/projects/AB5682C_240/port/port_spi_slave.o \
 	Output/obj/projects/AB5682C_240/port/port_tft.o \
 	Output/obj/projects/AB5682C_240/port/port_update.o \
@@ -1193,6 +1194,10 @@ Output/obj/projects/AB5682C_240/port/port_mute.o: port/port_mute.c
 	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 Output/obj/projects/AB5682C_240/port/port_spi_master.o: port/port_spi_master.c
+	mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+
+Output/obj/projects/AB5682C_240/port/spi_proto.o: port/spi_proto.c
 	mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 

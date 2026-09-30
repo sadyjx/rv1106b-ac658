@@ -888,6 +888,10 @@
 			<Option compilerVar="CC" />
 		</Unit>
 		<Unit filename="port/port_spi_master.h" />
+		<Unit filename="port/spi_proto.c">
+			<Option compilerVar="CC" />
+		</Unit>
+		<Unit filename="port/spi_proto.h" />
 		<Unit filename="port/port_spi_slave.c">
 			<Option compilerVar="CC" />
 		</Unit>
