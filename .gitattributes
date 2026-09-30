@@ -1,0 +1,7 @@
+# 按原字节保存。zip 里的 .xm 实际是带 CRLF 的 ASCII/UTF-8，不是 UTF-16LE；
+# 标成 binary 是为了禁止换行转换，避免 xmaker 读到被改过的脚本。
+*.xm binary
+*.a binary
+*.bin binary
+*.dcf binary
+*.rv32 binary

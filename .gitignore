@@ -1,0 +1,24 @@
+# 只忽略仓库根下的本机目录。sdk/app/tools 是源码，不能用无斜杠的 tools/。
+/.wine/
+/tools/
+
+# 原始资料压缩包和手册
+/data/
+
+# 编译中间文件
+*.o
+*.d
+*.rv32
+
+# Code::Blocks / xmaker 产物（资源目录 ui/、res/ 和 *.xm 仍要保留）
+sdk/app/projects/AB5682C_240/Output/obj/
+sdk/app/projects/AB5682C_240/Output/bin/app.bin
+sdk/app/projects/AB5682C_240/Output/bin/app.dcf
+sdk/app/projects/AB5682C_240/Output/bin/map.txt
+sdk/app/projects/AB5682C_240/Output/bin/appxm.o
+sdk/app/projects/AB5682C_240/Output/bin/*.lst
+sdk/app/projects/AB5682C_240/Output/bin/res.bin
+sdk/app/projects/AB5682C_240/Output/bin/ui.bin
+sdk/app/projects/AB5682C_240/Output/bin/xcfg.bin
+sdk/app/projects/AB5682C_240/Output/bin/ui_external.bin
+sdk/app/projects/AB5682C_240/Output/bin/app.xbf
