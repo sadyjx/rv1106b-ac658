@@ -14,6 +14,7 @@
 #define MQTT_PUB_MIN_MS 300
 
 #define MQTT_PUB_ACK_MS 3000    //发出后多久没等到 +MQTTPUB: 回执就记一笔(只记录, 不影响下一轮)
+#define MQTT_BOOT_WAIT_MS 4000  //第一包 AT 前先等模组开机。这期间 UART1 保持 115200。
 
 
 #define MQTT_PUB_FRAME_LEN  32
@@ -554,6 +555,10 @@ static void mqtt_pub_send(void)
 static u8 ipr_st;
 static u8 ipr_ok;
 static u8 ipr_err;
+static u32 ipr_uart_baud = UART1_BAUD_DEFAULT;
+static u32 boot_wait_at;
+static u8  boot_waited;
+static u8  boot_fast;
 
 static void ipr_send(const char *cmd, u32 now, u8 next)
 {
@@ -569,6 +574,7 @@ static void ipr_local_baud(u32 baud)
     uart1_set_baud(baud);
     at_parser_reset();
     uart1_rx_flush();
+    ipr_uart_baud = baud;
     delay_ms(20);
 }
 
@@ -584,7 +590,7 @@ static u8 ipr_switch_busy(u32 now)
 
     if (ipr_st == 0) {
         printf("[IPR] before: %u, set %u\r\n",
-               (unsigned)UART1_BAUD_DEFAULT, (unsigned)UART1_IPR_TARGET);
+               (unsigned)ipr_uart_baud, (unsigned)UART1_IPR_TARGET);
         snprintf(cmd, sizeof(cmd), "AT+IPR=%u\r", (unsigned)UART1_IPR_TARGET);
         ipr_send(cmd, now, 1);
         return 1;
@@ -660,11 +666,6 @@ static void mqtt_pub_step(void)
                     (int)mqtt_pub.seq, MQTT_PUB_ACK_MS);
         mqtt_pub.waiting_ack = false;
     }
-
-#if UART1_IPR_SWITCH_EN
-    if (ipr_switch_busy(now))
-        return;
-#endif
 
 #if SPI_PROTO_MODE
     if (!mqtt_sub_sent && !mqtt_raw.pending && !mqtt_pub.waiting_ack) {
@@ -827,17 +828,41 @@ void mqtt_task(void)
     }
 
     sp = &mqtt_steps[mqtt_st.step];
+    now = co_tick_get();
+
+    //第一包 AT 之前先等模组开机。UART1 仍是 115200，不在这里切波特率。
+    if (mqtt_st.step == MS_BOOT && mqtt_st.sent_cnt == 0 && !boot_waited) {
+        if (boot_wait_at == 0) {
+            boot_wait_at = now;
+            printf("[MQTT] BOOT wait %ums at %u\r\n",
+                   MQTT_BOOT_WAIT_MS, (unsigned)UART1_BAUD_DEFAULT);
+            return;
+        }
+        if ((u32)(now - boot_wait_at) < MQTT_BOOT_WAIT_MS)
+            return;
+        boot_waited = 1;
+        at_parser_reset();
+        uart1_rx_flush();
+    }
 
     //这一步还没发过 —— 先发
     if (mqtt_st.sent_cnt == 0) {
+        if (mqtt_st.step == MS_BOOT) {
+            at_parser_reset();
+            uart1_rx_flush();
+        }
         mqtt_send(sp->cmd);
         mqtt_st.sent_cnt = 1;
-        mqtt_st.sent_at  = co_tick_get();
+        mqtt_st.sent_at  = now;
         return;
     }
 
-    //条件成立 —— 走下一步
+    //条件成立 —— BOOT 的 OK 之后先切波特率，再走下一步
     if (mqtt_st.got) {
+#if UART1_IPR_SWITCH_EN
+        if (mqtt_st.step == MS_BOOT && ipr_switch_busy(now))
+            return;
+#endif
         mqtt_advance();
         return;
     }
@@ -856,6 +881,24 @@ void mqtt_task(void)
     }
 
     if (mqtt_st.sent_cnt >= sp->send_max) {
+#if UART1_IPR_SWITCH_EN
+        //只复位了 MCU 时，模组可能还停在上次的 921600。115200 的 AT 会看到杂字节。
+        if (mqtt_st.step == MS_BOOT && !boot_fast) {
+            boot_fast = 1;
+            printf("[IPR] 115200 no OK, try %u\r\n", (unsigned)UART1_IPR_TARGET);
+            ipr_local_baud(UART1_IPR_TARGET);
+            mqtt_st.sent_cnt = 0;
+            mqtt_st.got = false;
+            mqtt_st.err_seen = false;
+            mqtt_st.resp_seen = false;
+            return;
+        }
+        if (mqtt_st.step == MS_BOOT && boot_fast) {
+            printf("[IPR] %u no OK either, back to %u\r\n",
+                   (unsigned)UART1_IPR_TARGET, (unsigned)UART1_BAUD_DEFAULT);
+            ipr_local_baud(UART1_BAUD_DEFAULT);
+        }
+#endif
         mqtt_fail(mqtt_st.err_seen ? "out of retries, and +CME/+CMS ERROR was seen"
                                    : "out of retries, expected result never arrived");
         return;
