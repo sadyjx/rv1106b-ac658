@@ -313,15 +313,25 @@ void spi_slave_test(void)
 
 #if SPI_PROTO_MODE
 
+/*
+ * 中断只收发字节（proto_rx_byte / proto_commit，放在 .com_text.isr）。
+ * 校验、命令、MQTT 都在主循环 spi_slave_drain() 里做。
+ * 以前 proto_svc / proto_finish 在 Flash，中断一调用就 Halt（IRQ in Flash）。
+ * 回复装进 tx[] 之后拉 PHY_INT，主机应等这根线再开下一帧。
+ */
 #define DOWN_SLOTS  2
 #define DOWN_BYTES  54
 
 static u8  tx[SPI_FRAME_SIZE];
-static u8  rx[SPI_FRAME_SIZE];
-static u16 rx_n;
-static u8  tx_pos;
-static u8  tx_cmd;
-static u8  cs_irq_ok;
+static u8  rx_q[2][SPI_FRAME_SIZE];
+static volatile u8  rx_fill;
+static volatile u16 rx_n;
+static volatile u8  rx_ready;
+static volatile u8  rx_ready_idx;
+static volatile u16 rx_ready_n;
+static volatile u8  tx_pos;
+static volatile u8  tx_cmd;
+static volatile u8  cs_irq_ok;
 
 static spi_bulk_asm_t bulk;
 
@@ -357,18 +367,24 @@ static void proto_arm_int(void)
 static void proto_load(const spi_frame_t *f)
 {
     spi_frame_t empty;
+    u8 tmp[SPI_FRAME_SIZE];
+    u8 cmd;
 
-    if (spi_frame_encode(f, tx) != 0) {
+    if (spi_frame_encode(f, tmp) != 0) {
         memset(&empty, 0, sizeof(empty));
         empty.version = SPI_VERSION;
-        spi_frame_encode(&empty, tx);
-        tx_cmd = 0;
+        spi_frame_encode(&empty, tmp);
+        cmd = 0;
     } else {
-        tx_cmd = f->cmd;
+        cmd = f->cmd;
     }
+    GLOBAL_INT_DISABLE();
+    memcpy(tx, tmp, SPI_FRAME_SIZE);
+    tx_cmd = cmd;
     tx_pos = 0;
     SPI1BUF = tx[0];
     proto_arm_int();
+    GLOBAL_INT_RESTORE();
 }
 
 static void proto_mark(u8 cmd, u16 seq, u16 len, u8 err)
@@ -478,7 +494,7 @@ static void proto_publish(const u8 *data, u16 len, u8 from_bulk, u16 seq, u8 req
     proto_ok(req, seq, 0, 0);
 }
 
-static void proto_on_frame(void)
+static void proto_on_frame(const u8 *frm)
 {
     spi_frame_t in;
     int dec;
@@ -489,7 +505,7 @@ static void proto_on_frame(void)
     if (bulk.held && !mqtt_pub_busy())
         spi_bulk_asm_release(&bulk);
 
-    dec = spi_frame_decode(rx, &in);
+    dec = spi_frame_decode(frm, &in);
     if (dec != SPI_DEC_OK) {
         if (dec == SPI_DEC_CRC)
             st_crc++;
@@ -537,7 +553,9 @@ static void proto_on_frame(void)
         err = SPI_ERR_BULK;
         rc = spi_bulk_asm_push(&bulk, in.data, in.len, &err);
         if (rc < 0) {
+            GLOBAL_INT_DISABLE();
             st_drop++;
+            GLOBAL_INT_RESTORE();
             proto_fail(in.seq, err);
             break;
         }
@@ -553,45 +571,69 @@ static void proto_on_frame(void)
     }
 }
 
-static void proto_finish(void)
+static void proto_finish_buf(const u8 *frm, u16 n)
 {
-    u16 n;
-
-    n = rx_n;
-    rx_n = 0;
     if (n == 0)
         return;
     if (n != SPI_FRAME_SIZE) {
         if (n < SPI_FRAME_SIZE)
             st_short++;
-        else
+        else {
+            GLOBAL_INT_DISABLE();
             st_drop++;
+            GLOBAL_INT_RESTORE();
+        }
         proto_mark(0, 0, n, (n < SPI_FRAME_SIZE) ? 1 : 4);
         if (tx_pos < SPI_FRAME_SIZE) {
+            GLOBAL_INT_DISABLE();
             tx_pos = 0;
             SPI1BUF = tx[0];
             proto_arm_int();
+            GLOBAL_INT_RESTORE();
         } else {
             proto_empty();
         }
         return;
     }
-    proto_on_frame();
+    proto_on_frame(frm);
 }
 
-static void proto_svc(void)
+AT(.com_text.isr)
+static void proto_commit(void)
+{
+    u16 n;
+
+    n = rx_n;
+    if (n == 0)
+        return;
+    if (rx_ready) {
+        st_drop++;
+        rx_n = 0;
+        return;
+    }
+    rx_ready_n = n;
+    rx_ready_idx = rx_fill;
+    rx_ready = 1;
+    rx_fill ^= 1;
+    rx_n = 0;
+}
+
+AT(.com_text.isr)
+static void proto_rx_byte(void)
 {
     u8 b;
     u8 first;
+    u16 n;
 
     b = (u8)SPI1BUF;
     SPI1CPND = BIT(16);
 
-    first = (rx_n == 0) ? 1 : 0;
-    if (rx_n < SPI_FRAME_SIZE)
-        rx[rx_n] = b;
-    if (rx_n < 0xFFFE)
-        rx_n++;
+    n = rx_n;
+    first = (n == 0) ? 1 : 0;
+    if (n < SPI_FRAME_SIZE)
+        rx_q[rx_fill][n] = b;
+    if (n < 0xFFFE)
+        rx_n = (u16)(n + 1);
     if (first && tx_cmd)
         PHY_INT_LOW();
 
@@ -605,7 +647,7 @@ static void proto_svc(void)
     }
 
     if (!cs_irq_ok && rx_n == SPI_FRAME_SIZE)
-        proto_finish();
+        proto_commit();
 }
 
 AT(.com_text.isr)
@@ -613,9 +655,9 @@ static void spi_cs_rise_isr(void)
 {
     GLOBAL_INT_DISABLE();
     if (SPI1CON & BIT(16))
-        proto_svc();
+        proto_rx_byte();
     if (SPI_CS_IS_HIGH())
-        proto_finish();
+        proto_commit();
     GLOBAL_INT_RESTORE();
 }
 
@@ -625,9 +667,9 @@ void spi_slave_isr(void)
     if (!(SPI1CON & BIT(16)))
         return;
     GLOBAL_INT_DISABLE();
-    proto_svc();
+    proto_rx_byte();
     if (SPI_CS_IS_HIGH() && rx_n)
-        proto_finish();
+        proto_commit();
     GLOBAL_INT_RESTORE();
 }
 
@@ -677,6 +719,10 @@ void spi_slave_init(void)
 
     memset(&bulk, 0, sizeof(bulk));
     rx_n = 0;
+    rx_fill = 0;
+    rx_ready = 0;
+    rx_ready_idx = 0;
+    rx_ready_n = 0;
     tx_cmd = 0;
     st_ok = st_short = st_crc = st_fmt = st_drop = 0;
     down_r = down_w = down_n = 0;
@@ -697,11 +743,34 @@ void spi_slave_init(void)
 
 u16 spi_slave_drain(void)
 {
+    u8 local[SPI_FRAME_SIZE];
+    u16 n;
+    u16 copy;
+    u8 idx;
+
     if (!PHY_RST_IS_HIGH()) {
         printf("PHY_RST low, soft reset\r\n");
         WDT_RST();
     }
-    return 0;
+    if (!rx_ready)
+        return 0;
+
+    GLOBAL_INT_DISABLE();
+    if (!rx_ready) {
+        GLOBAL_INT_RESTORE();
+        return 0;
+    }
+    idx = rx_ready_idx;
+    n = rx_ready_n;
+    copy = n;
+    if (copy > SPI_FRAME_SIZE)
+        copy = SPI_FRAME_SIZE;
+    memcpy(local, rx_q[idx], copy);
+    rx_ready = 0;
+    GLOBAL_INT_RESTORE();
+
+    proto_finish_buf(local, n);
+    return 1;
 }
 
 u16 spi_slave_frame_take(const u8 **buf, u32 *seq)

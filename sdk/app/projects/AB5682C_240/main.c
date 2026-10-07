@@ -124,8 +124,9 @@ static void app_loop(void)
         //   解析出来的行再转给状态机判读。
         uart1_rx_pump();
 
-        //2) SPI 从机走一步。和上面那句是**同一个模式** —— "中断只往环里塞, 主循环负责搬到空":
-        //   中断(spi_slave_isr)只管把字节塞进环, 这里把环搬空、切帧、帧尾对齐回包。
+        //2) SPI 从机走一步。和上面那句是**同一个模式** —— 中断只收发字节, 主循环再处理:
+        //   mode0: 中断把字节塞进环, 这里搬空、切帧、帧尾对齐回包。
+        //   mode1: 中断只把字节放进双缓冲并移出 tx[], 这里校验帧、执行命令、装下一帧回复。
         //
         //**这一步不能省, 也不能挪到"几十毫秒才轮一次"的地方**(port_spi_slave.h 讲这件事):
         //它的调用间隔就是分帧的精度 —— 帧结束到下一次 drain 之间收到的字节会被算进这一帧。
@@ -198,7 +199,21 @@ static void app_loop(void)
         //所有任务的耗时(转发一条 30 字节回话约 12ms), 一轮可能到 20ms 以上。100kHz 下 20ms
         //是 250 字节, 512 的环还有余量; **1MHz 下要 2500 字节, 环直接爆**。
         //判据是 [SLAVE] 那行的 drop= —— 非 0 就按 port_spi_slave.c 顶上那个式子重算环大小。
+        //正式协议的组帧在 spi_slave_drain() 里。把这 10ms 拆成 1ms, 主循环在睡觉时
+        //也能在大约 1ms 内把回复装进发送缓冲并拉高 PHY_INT。uart1_rx_pump() 那一段
+        //仍然会挡住, 主机要等 PHY_INT, 不能假定 CS 上升后 1ms 回复一定已经准备好。
+#if SPI_PROTO_MODE
+        {
+            u32 slice;
+
+            for (slice = 0; slice < APP_LOOP_MS; slice++) {
+                delay_ms(1);
+                spi_slave_drain();
+            }
+        }
+#else
         delay_ms(APP_LOOP_MS);
+#endif
         dly_ms += APP_LOOP_MS;
     }
 }
