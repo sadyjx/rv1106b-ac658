@@ -356,6 +356,20 @@ static volatile u8  log_err;
 static volatile u16 log_seq;
 static volatile u16 log_len;
 
+#define IMG_TIMEOUT_MS  500
+
+static u8  img_buf[SPI_IMG_MAX + 1];
+static u8  img_armed;
+static u8  img_id;
+static u16 img_len;
+static u16 img_crc;
+static u16 img_seq;
+static volatile u8 img_mode;
+static volatile u8 img_done;
+static volatile u8 img_abort;
+static volatile u8 img_saw_low;
+static u32 img_t0;
+
 static void proto_arm_int(void)
 {
     if (tx_cmd || down_n)
@@ -494,6 +508,105 @@ static void proto_publish(const u8 *data, u16 len, u8 from_bulk, u16 seq, u8 req
     proto_ok(req, seq, 0, 0);
 }
 
+static void img_hw_byte(void)
+{
+    img_mode = 0;
+    SPI1CON = BIT(4) | BIT(1) | BIT(0);
+    SPI1CPND = BIT(16);
+    SPI1CON |= BIT(7);
+}
+
+static void img_result(u16 seq, u8 status)
+{
+    u8 d[4];
+
+    d[0] = status;
+    d[1] = img_id;
+    d[2] = (u8)(img_len >> 8);
+    d[3] = (u8)img_len;
+    proto_ok(SPI_CMD_IMG, seq, d, 4);
+}
+
+static void img_dma_start(void)
+{
+    GLOBAL_INT_DISABLE();
+    img_done = 0;
+    img_abort = 0;
+    img_saw_low = 0;
+    img_mode = 1;
+    SPI1CON &= ~BIT(7);
+    SPI1CPND = BIT(16);
+    SPI1CON = BIT(4) | BIT(1) | BIT(0);
+    SPI1DMAADR = DMA_ADR(img_buf);
+    SPI1DMACNT = img_len;
+    SPI1CON |= BIT(7);
+    img_t0 = co_tick_get();
+    PHY_INT_HIGH();
+    GLOBAL_INT_RESTORE();
+    proto_mark(SPI_CMD_IMG, img_seq, img_len, 0);
+}
+
+static void img_finish(void)
+{
+    u8 bad;
+    u16 got;
+
+    GLOBAL_INT_DISABLE();
+    bad = (img_abort && !img_done) ? 1 : 0;
+    if (img_done && !img_saw_low)
+        bad = 1;
+    img_hw_byte();
+    GLOBAL_INT_RESTORE();
+    if (bad) {
+        st_drop++;
+        proto_fail(img_seq, SPI_ERR_IMG);
+        return;
+    }
+    got = spi_crc16(img_buf, img_len);
+    if (got != img_crc) {
+        st_crc++;
+        img_result(img_seq, SPI_IMG_CRC);
+        return;
+    }
+    img_result(img_seq, SPI_IMG_OK);
+}
+
+static void img_on_cmd(const spi_frame_t *in)
+{
+    spi_img_hdr_t h;
+    u8 err;
+    u8 ack[4];
+
+    if (img_mode) {
+        proto_fail(in->seq, SPI_ERR_BUSY);
+        return;
+    }
+    err = SPI_ERR_PARAM;
+    if (spi_img_parse(in->data, in->len, &h, &err) != 0) {
+        proto_fail(in->seq, err);
+        return;
+    }
+    if (h.sub == SPI_IMG_ARM) {
+        img_id = h.id;
+        img_len = h.len;
+        img_crc = h.crc;
+        img_armed = 1;
+        ack[0] = SPI_IMG_OK;
+        ack[1] = img_id;
+        ack[2] = (u8)(img_len >> 8);
+        ack[3] = (u8)img_len;
+        proto_ok(SPI_CMD_IMG, in->seq, ack, 4);
+        return;
+    }
+    if (!img_armed || h.id != img_id) {
+        proto_fail(in->seq, SPI_ERR_PARAM);
+        return;
+    }
+    img_armed = 0;
+    img_seq = in->seq;
+    img_dma_start();
+}
+
 static void proto_on_frame(const u8 *frm)
 {
     spi_frame_t in;
@@ -564,6 +677,9 @@ static void proto_on_frame(const u8 *frm)
             break;
         }
         proto_ok(SPI_CMD_BULK, in.seq, 0, 0);
+        break;
+    case SPI_CMD_IMG:
+        img_on_cmd(&in);
         break;
     default:
         proto_fail(in.seq, SPI_ERR_BAD_CMD);
@@ -651,9 +767,25 @@ static void proto_rx_byte(void)
 }
 
 AT(.com_text.isr)
+static void img_isr_pend(void)
+{
+    if (SPI1CON & BIT(16)) {
+        SPI1CPND = BIT(16);
+        img_done = 1;
+    }
+}
+
+AT(.com_text.isr)
 static void spi_cs_rise_isr(void)
 {
     GLOBAL_INT_DISABLE();
+    if (img_mode) {
+        img_isr_pend();
+        if (SPI_CS_IS_HIGH() && !img_done)
+            img_abort = 1;
+        GLOBAL_INT_RESTORE();
+        return;
+    }
     if (SPI1CON & BIT(16))
         proto_rx_byte();
     if (SPI_CS_IS_HIGH())
@@ -664,6 +796,12 @@ static void spi_cs_rise_isr(void)
 AT(.com_text.isr)
 void spi_slave_isr(void)
 {
+    if (img_mode) {
+        GLOBAL_INT_DISABLE();
+        img_isr_pend();
+        GLOBAL_INT_RESTORE();
+        return;
+    }
     if (!(SPI1CON & BIT(16)))
         return;
     GLOBAL_INT_DISABLE();
@@ -751,6 +889,18 @@ u16 spi_slave_drain(void)
     if (!PHY_RST_IS_HIGH()) {
         printf("PHY_RST low, soft reset\r\n");
         WDT_RST();
+    }
+    if (img_mode) {
+        if (!SPI_CS_IS_HIGH())
+            img_saw_low = 1;
+        if (!img_done && !img_abort &&
+            (u32)(co_tick_get() - img_t0) >= IMG_TIMEOUT_MS)
+            img_abort = 1;
+        if (img_done || img_abort) {
+            img_finish();
+            return 1;
+        }
+        return 0;
     }
     if (!rx_ready)
         return 0;

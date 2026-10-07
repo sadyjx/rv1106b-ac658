@@ -55,6 +55,7 @@ CS 上升沿是帧边界。收到的字节不是 64，或者魔数 / 版本 / �
 | 4 | CFG | 配置，占位 |
 | 5 | DOWN | 取一条下行 |
 | 6 | BULK | 分片，拼完后按 PUB 发 |
+| 7 | IMG | 半双工 DMA 收一截原始图像 |
 
 成功回复的命令字节是 `请求 | 0x80`，序号与请求相同。PING / PUB / BULK 接受时载荷长度为 0。
 
@@ -68,6 +69,7 @@ CS 上升沿是帧边界。收到的字节不是 64，或者魔数 / 版本 / �
 | 4 | BULK | 分片头非法、最后一片标志不对、或同一序号内容冲突 |
 | 5 | TOO_BIG | 拼起来超过 2048 字节 |
 | 6 | PARAM | topic 或 payload 含有 AT 命令里不能直接放的字节 |
+| 7 | IMG | 收图没武装、DMA 超时、CS 提前抬高，或 DMA 完成标志在时钟开始前就置位 |
 
 短帧、超长帧、坏魔数、坏版本、坏长度、坏 CRC 只计数，不回 `0xFF`。
 
@@ -145,6 +147,50 @@ DOWN：连上 MQTT 后从机订 `watch/ab5682c/down`（QoS 0）。ML307Y《MQTT 
 
 对照 RV1106 仓库 `feat/ac658-spi` 提交 `cc7a203`（只读，未改那个仓库）。帧头、CRC、命令号、BULK 6 字节头与 `ac658_frame` 相同，单测用了同一组向量（`"123456789"` → `0x29B1`，PING 序号 `0x1234` 载荷 `10 20 30`，100 字节分成 48+48+4）。
 
-- PUB 的 topic/payload 布局、`0xFF` 帧的 `data[0]` 错误码（1 BAD_CMD、2 BAD_LEN、3 BUSY、4 BULK、5 TOO_BIG、6 PARAM）以及 STATUS 的 16 字节顺序、宽度和大端，和主机 `ParseStatus` / `ErrorName` 一致。主机把偏移 6 的成员叫做 `frames_size`，含义仍是短帧或超长帧计数。
+- PUB 的 topic/payload 布局、`0xFF` 帧的 `data[0]` 错误码（1 BAD_CMD、2 BAD_LEN、3 BUSY、4 BULK、5 TOO_BIG、6 PARAM、7 IMG）以及 STATUS 的 16 字节顺序、宽度和大端，和主机 `ParseStatus` / `ErrorName` 一致。主机把偏移 6 的成员叫做 `frames_size`，含义仍是短帧或超长帧计数。`cc7a203` 还没有 IMG。
 - 主机 `ReassembleBulk` 是整批重组：重复序号直接失败，`msg_id` 或 `count` 不一致也不会从新片重开。从机边收边拼：内容相同的重复片忽略，内容不同才失败；`msg_id` 或 `count` 变了就丢掉未完成的那条。
 - 上文的主机 PUB 限速（两条至少 350 ms，BUSY 退避约 100 ms，PING/STATUS 不限）是本协议对主机的要求。`cc7a203` 仍用 `ac658_interval_ms`（默认 1000 ms，下限 1 ms）限制每一拍，BUSY 要等到下一拍才重发。
+
+## 收图（半双工 DMA）
+
+控制面不变：64 字节全双工，中断里逐字节收发。图像本体不走这 64 字节，也不走 MQTT。SPI1 没有 RX FIFO / 水位中断。`SPI1CON.bit4`（RXSEL）在 DMA 时只能选一边：0 发送，1 接收。所以收图时 `RXSEL=1`，MISO 上的字节作废，主机不要拿来当应答。
+
+`SPI1DMACNT` 只有 11 位，一截最多 **2047** 字节。更长的图由主机拆开，每截重复下面的四拍。
+
+ARM 载荷 10 字节，大端：
+
+| 偏移 | 字段 |
+| --- | --- |
+| 0 | `1`（ARM） |
+| 1 | id |
+| 2..3 | 这一截的字节数，1..2047 |
+| 4..5 | 这截原始字节的 CRC16/CCITT-FALSE |
+| 6..7 | index，从 0 |
+| 8..9 | count，至少 1 |
+
+GO 载荷至少 2 字节：`2`，同一个 id。
+
+四拍：
+
+1. 主机发 IMG/ARM（命令 7）。这一拍移出的是上一帧的旧回复。从机在主循环里武装参数，把 `IMG|0x80` 放进发送缓冲：`data[0]=0`，`data[1]=id`，`data[2..3]=len`，并拉高 PHY_INT。控制帧时钟保持 **100 kHz**。
+2. 主机等 PHY_INT，再发 IMG/GO。这一拍移出的才是 ARM 的应答。CS 抬高之后从机才切 DMA：关掉逐字节处理，`RXSEL=1`，`SPI1DMAADR` 指向片内缓冲，写 `SPI1DMACNT` 启动，再拉高 PHY_INT。
+3. 主机等这根 PHY_INT，然后 CS 拉低，连续打出正好 `len` 个原始字节，再拉高 CS。不要多时钟，也不要夹 64 字节帧头。图像这一段可以试 **500 kHz～1 MHz**。1 MHz 全双工逐字节已经实测每帧少 1 字节；DMA 是为了躲开那个逐字节中断，**还没有在板上量过**。
+4. 从机 DMA 完成（`SPIPND`）或 CS 提前抬高 / 500 ms 没完成。切回逐字节从机，拉高 PHY_INT。主机再发一拍 PING（或任意 64 字节控制帧）把结果移出来：成功是 `IMG|0x80`，`data[0]=0`；CRC 不对是同一条命令，`data[0]=2`。超时、没武装、或完成标志在时钟开始前就置位，回 `0xFF`，`data[0]=7`（IMG）。
+
+字节中断和 DMA 共用 `spi_slave_isr`。`img_mode` 为 1 时中断只看 `SPIPND` 并清掉，不读 `SPI1BUF`。CS 上升若 DMA 还没完成，记失败。主循环看到 CS 曾经拉低才承认这次完成；一个时钟都没有就完成，当成启动失败退回字节模式。
+
+从机把原始字节留在 RAM 里，直到下一次 ARM 覆盖。不发给 MQTT。
+
+主机仓库这次没改。联调时在现有 `ac658_spi_probe` 之外按上面四拍写即可，伪代码：
+
+```text
+spi_xfer(arm_frame)                 # 100 kHz，丢掉 MISO
+wait PHY_INT
+spi_xfer(go_frame) -> arm_ack       # 仍是 100 kHz，检查 cmd=0x87 且 data[0]=0
+wait PHY_INT
+cs_low(); spi_clock(raw, len); cs_high()   # 可换 500 kHz～1 MHz，忽略 MISO
+wait PHY_INT
+spi_xfer(ping_frame) -> img_result  # 回到 100 kHz
+```
+
+已知风险：手册没有从机 DMA 例程。写 `SPI1DMACNT` 在从机模式下是“武装”，还是会自己产生时钟，要以示波器为准。若第三拍 MISO 不是空闲、或结果帧的 `data[0]` 一直是 7，就先退回 100 kHz 全双工，不要把控制帧也放进 DMA。相对 100 kHz 逐字节，DMA 收图时 CPU 不再每字节进中断，64 字节约 5 ms 的中断开销会收成一次完成中断；1 MHz 下一截 2047 字节约 16 ms 时钟。控制帧仍是 100 kHz 全双工，吞吐提升只发生在图像那一段。

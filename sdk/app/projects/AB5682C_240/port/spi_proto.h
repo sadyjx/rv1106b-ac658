@@ -31,6 +31,7 @@
 #define SPI_CMD_CFG         4
 #define SPI_CMD_DOWN        5
 #define SPI_CMD_BULK        6
+#define SPI_CMD_IMG         7
 #define SPI_CMD_RSP         0x80
 #define SPI_CMD_ERR         0xFF
 
@@ -40,6 +41,7 @@
 #define SPI_ERR_BULK        4
 #define SPI_ERR_TOO_BIG     5
 #define SPI_ERR_PARAM       6
+#define SPI_ERR_IMG         7
 
 #define SPI_DEC_OK          0
 #define SPI_DEC_MAGIC       1
@@ -60,6 +62,25 @@
 #define SPI_DEFAULT_TOPIC   "watch/ab5682c/data"
 
 #define SPI_PUB_OFF_TOPICLEN 0
+
+// 收图。控制帧仍是上面的 64 字节全双工。图像本体不进这 64 字节，
+// 由主机在 GO 之后用单独的 CS 事务按原始字节时钟送出。
+// SPI1DMACNT 只有 11 位，一截最多 2047 字节。
+#define SPI_IMG_ARM         1
+#define SPI_IMG_GO          2
+#define SPI_IMG_HDR_SIZE    10
+#define SPI_IMG_MAX         2047
+#define SPI_IMG_OK          0
+#define SPI_IMG_CRC         2
+
+typedef struct {
+    uint8_t  sub;
+    uint8_t  id;
+    uint16_t len;
+    uint16_t crc;
+    uint16_t index;
+    uint16_t count;
+} spi_img_hdr_t;
 
 typedef struct {
     uint8_t  version;
@@ -107,5 +128,9 @@ int spi_pub_parse(const uint8_t *data, uint16_t len,
 // 不再按逗号切。拷贝长度为 min(payload_len, 行内剩余, cap)。
 // 返回 0：这是一条 publish URC（out_len 可为 0）。返回 -1：不是 publish，或头部不完整。
 int spi_mqtt_urc_publish(const char *line, uint8_t *out, uint16_t cap, uint16_t *out_len);
+
+// ARM：载荷 10 字节，sub=1，id，len，crc16，index，count，都是大端。
+// GO：至少 2 字节，sub=2，id。成功返回 0。
+int spi_img_parse(const uint8_t *data, uint16_t len, spi_img_hdr_t *out, uint8_t *err);
 
 #endif

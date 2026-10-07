@@ -260,6 +260,44 @@ static void test_urc(void)
     }
 }
 
+static void test_img(void)
+{
+    spi_img_hdr_t h;
+    uint8_t err = 0xFF;
+    uint8_t arm[10];
+    uint8_t go[2];
+
+    arm[0] = SPI_IMG_ARM;
+    arm[1] = 7;
+    arm[2] = 0x01;
+    arm[3] = 0x00;
+    arm[4] = 0x29;
+    arm[5] = 0xB1;
+    arm[6] = 0;
+    arm[7] = 0;
+    arm[8] = 0;
+    arm[9] = 1;
+    expect(spi_img_parse(arm, 10, &h, &err) == 0, "arm parses");
+    expect(h.sub == SPI_IMG_ARM && h.id == 7 && h.len == 256 && h.crc == 0x29B1,
+           "arm fields");
+    expect(h.index == 0 && h.count == 1, "arm index");
+
+    arm[2] = 0x08;
+    arm[3] = 0x00;
+    expect(spi_img_parse(arm, 10, &h, &err) != 0 && err == SPI_ERR_TOO_BIG,
+           "2048 rejected");
+    expect(spi_img_parse(arm, 9, &h, &err) != 0 && err == SPI_ERR_BAD_LEN,
+           "short arm rejected");
+
+    go[0] = SPI_IMG_GO;
+    go[1] = 7;
+    expect(spi_img_parse(go, 2, &h, &err) == 0 && h.sub == SPI_IMG_GO && h.id == 7,
+           "go parses");
+    go[0] = 9;
+    expect(spi_img_parse(go, 2, &h, &err) != 0 && err == SPI_ERR_PARAM,
+           "bad sub rejected");
+}
+
 int main(void)
 {
     test_crc();
@@ -267,6 +305,7 @@ int main(void)
     test_bulk();
     test_pub();
     test_urc();
+    test_img();
     if (g_fails) {
         fprintf(stderr, "%d failed\n", g_fails);
         return 1;

@@ -418,3 +418,46 @@ int spi_mqtt_urc_publish(const char *line, uint8_t *out, uint16_t cap, uint16_t 
     *out_len = n;
     return 0;
 }
+
+int spi_img_parse(const uint8_t *data, uint16_t len, spi_img_hdr_t *out, uint8_t *err)
+{
+    if (!err)
+        return -1;
+    *err = SPI_ERR_PARAM;
+    if (!data || !out)
+        return -1;
+    if (len < 1) {
+        *err = SPI_ERR_BAD_LEN;
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->sub = data[0];
+    if (out->sub == SPI_IMG_GO) {
+        if (len < 2) {
+            *err = SPI_ERR_BAD_LEN;
+            return -1;
+        }
+        out->id = data[1];
+        *err = 0;
+        return 0;
+    }
+    if (out->sub != SPI_IMG_ARM) {
+        *err = SPI_ERR_PARAM;
+        return -1;
+    }
+    if (len < SPI_IMG_HDR_SIZE) {
+        *err = SPI_ERR_BAD_LEN;
+        return -1;
+    }
+    out->id = data[1];
+    out->len = get_be16(data + 2);
+    out->crc = get_be16(data + 4);
+    out->index = get_be16(data + 6);
+    out->count = get_be16(data + 8);
+    if (out->len == 0 || out->len > SPI_IMG_MAX) {
+        *err = SPI_ERR_TOO_BIG;
+        return -1;
+    }
+    *err = 0;
+    return 0;
+}
