@@ -1,0 +1,860 @@
+#include "port_pt.h"
+#include "port_spi_slave.h"
+#include "port_uart1.h"
+
+#define PT_CAP          2048
+#define PT_MASK         (PT_CAP - 1)
+#define PT_BOOT_MS      4000
+#define PT_DMA_MS       500
+#define PT_HINT_DEF     256
+
+#define AT_SPI __attribute__((section(".com_text.spi"), noinline))
+#define AT_ISR __attribute__((section(".com_text.isr"), noinline))
+
+static u8  rx_mem[PT_CAP];
+static u8  tx_mem[PT_CAP];
+static volatile u16 rx_w;
+static volatile u16 rx_r;
+static u16 tx_w;
+static u16 tx_commit;
+static u16 tx_uart;
+
+static spi_flow_t flow;
+static u8  flags;
+static u8  modem_state;
+static u32 uart_baud;
+static u16 blk_hint = PT_HINT_DEF;
+static u16 c_ok, c_size, c_crc, c_fmt, c_rx_drop, c_uart;
+static u16 c_blk_ok, c_blk_fail, c_rewind, c_hs_fail;
+static u32 boot_at;
+
+static volatile u8 dma_on;
+static volatile u8 dma_done;
+static volatile u8 dma_abort;
+static u8  dma_dir;
+static u8  dma_id;
+static u16 dma_len;
+static u16 dma_crc;
+static u16 dma_seq;
+static u8 *dma_ptr;
+static u32 dma_t0;
+static u8  armed;
+static u8  arm_id;
+static u16 arm_len;
+static u16 arm_crc;
+static u8  prev_id;
+static u8  prev_st = SPI_BLK_ST_NONE;
+static u8  hs_ok;
+static u8  hs_step;
+static u32 hs_at;
+static u8  baud_pending;
+static u32 baud_target;
+
+#if PT_BLK_DN_PAD
+static u8 dn_pad_mem[PT_CAP];
+#endif
+
+static u16 tx_used(void)
+{
+    return (u16)(tx_commit - tx_uart);
+}
+
+static u16 tx_free(void)
+{
+    u16 used = tx_used();
+    if (dma_on && dma_dir == 1)
+        used = (u16)(used + dma_len);
+    if (used >= PT_CAP)
+        return 0;
+    return (u16)(PT_CAP - used);
+}
+
+static u16 tx_contig(void)
+{
+    u16 free = tx_free();
+    u16 tail = (u16)(PT_CAP - (tx_commit & PT_MASK));
+    return free < tail ? free : tail;
+}
+
+static void tx_put(const u8 *p, u16 n)
+{
+    u16 i;
+    for (i = 0; i < n; i++)
+        tx_mem[(tx_w + i) & PT_MASK] = p[i];
+    tx_w = (u16)(tx_w + n);
+    tx_commit = tx_w;
+}
+
+static void sync_rx_end(void)
+{
+    flow.rx_end = (u16)(flow.rx_base + (u16)(rx_w - rx_r));
+}
+
+static void rx_drop_prefix(u16 old_base)
+{
+    u16 n = (u16)(flow.rx_base - old_base);
+    rx_r = (u16)(rx_r + n);
+}
+
+AT_ISR
+void pt_uart_rx(const u8 *buf, u16 len)
+{
+    u16 i;
+    for (i = 0; i < len; i++) {
+        if ((u16)(rx_w - rx_r) >= PT_CAP) {
+            if (c_rx_drop != 0xFFFF)
+                c_rx_drop++;
+            flags = (u8)(flags | SPI_FL_RX_OVF);
+            continue;
+        }
+        rx_mem[rx_w & PT_MASK] = buf[i];
+        rx_w++;
+    }
+}
+
+AT_ISR
+u8 pt_dma_active(void)
+{
+    return dma_on;
+}
+
+AT_ISR
+void pt_dma_on_cs(u8 cs_high)
+{
+    if (!dma_on)
+        return;
+    if (SPI1CON & BIT(16)) {
+        SPI1CPND = BIT(16);
+        dma_done = 1;
+    }
+    if (cs_high && !dma_done)
+        dma_abort = 1;
+}
+
+u8 pt_want_int(void)
+{
+    sync_rx_end();
+    return spi_flow_rx_unsent(&flow) ? 1 : 0;
+}
+
+static void reply(u8 cmd, u16 seq, const u8 *data, u16 len)
+{
+    spi_slave_reply(cmd, seq, data, len);
+}
+
+static void reply_err(u16 seq, const u8 *data, u16 len)
+{
+    spi_slave_reply_err(seq, data, len);
+}
+
+static void err_code(u16 seq, u8 code)
+{
+    u8 b = code;
+    reply_err(seq, &b, 1);
+}
+
+static void err_off(u16 seq)
+{
+    u8 b[5];
+    b[0] = SPI_ERR_OFFSET;
+    spi_put_be16(b + 1, flow.tx_expect);
+    spi_put_be16(b + 3, flow.rx_base);
+    reply_err(seq, b, 5);
+}
+
+static u8 xfer_flags(void)
+{
+    u8 f = flags;
+    if (modem_state == 3)
+        f = (u8)(f | SPI_FL_MODEM_READY);
+    else
+        f = (u8)(f & (u8)~SPI_FL_MODEM_READY);
+    if (tx_free() < SPI_XFER_TX_MAX)
+        f = (u8)(f | SPI_FL_TX_FULL);
+    if (spi_flow_rx_unsent(&flow) >= blk_hint)
+        f = (u8)(f | SPI_FL_RX_BLK);
+    return f;
+}
+
+static void on_xfer(const spi_frame_t *in)
+{
+    uint16_t tx_off, rx_ack, dlen, skip, take;
+    const uint8_t *pl;
+    uint8_t err = SPI_ERR_PARAM;
+    int is_short = 0;
+    int rewind = 0;
+    u8 out[SPI_PAYLOAD_MAX];
+    u16 nsend;
+    u16 unsent;
+
+    if (spi_xfer_parse(in->data, in->len, &tx_off, &rx_ack, &pl, &dlen, &err) != 0) {
+        err_code(in->seq, err);
+        return;
+    }
+    sync_rx_end();
+    {
+        u16 old_base = flow.rx_base;
+        if (spi_flow_rx_ack(&flow, rx_ack, &rewind) != 0) {
+            err_off(in->seq);
+            return;
+        }
+        rx_drop_prefix(old_base);
+    }
+    if (rewind)
+        c_rewind = (u16)(c_rewind + 1);
+    if (!dma_on) {
+        spi_flow_tx_plan(&flow, tx_off, dlen, tx_free(), &skip, &take, &is_short);
+        if (take)
+            tx_put(pl + skip, take);
+        spi_flow_tx_commit(&flow, take);
+    } else if (dlen) {
+        is_short = 1;
+    }
+    sync_rx_end();
+    unsent = spi_flow_rx_unsent(&flow);
+    nsend = unsent > SPI_XFER_RX_MAX ? SPI_XFER_RX_MAX : unsent;
+    out[0] = xfer_flags();
+    if (is_short)
+        out[0] = (u8)(out[0] | SPI_FL_TX_SHORT);
+    if (rewind)
+        out[0] = (u8)(out[0] | SPI_FL_RX_REWIND);
+    spi_put_be16(out + 1, flow.tx_expect);
+    spi_put_be16(out + 3, flow.rx_next);
+    {
+        u16 i;
+        u16 idx = rx_r;
+        u16 ahead = (u16)(flow.rx_next - flow.rx_base);
+        idx = (u16)(rx_r + ahead);
+        for (i = 0; i < nsend; i++)
+            out[7 + i] = rx_mem[(idx + i) & PT_MASK];
+    }
+    spi_flow_rx_emit(&flow, nsend, nsend ? 1 : 0);
+    spi_put_be16(out + 5, spi_flow_rx_unsent(&flow));
+    reply(SPI_CMD_XFER, in->seq, out, (u16)(SPI_XFER_RX_HDR + nsend));
+}
+
+static void on_status(const spi_frame_t *in)
+{
+    u8 b[SPI_STATUS_LEN];
+    u8 fl;
+    u32 up;
+
+    if (in->len > 1) {
+        err_code(in->seq, SPI_ERR_BAD_LEN);
+        return;
+    }
+    sync_rx_end();
+    fl = xfer_flags();
+    memset(b, 0, sizeof b);
+    b[0] = SPI_VERSION;
+    b[1] = fl;
+    b[2] = modem_state;
+    spi_put_be32(b + 3, uart_baud);
+    spi_put_be16(b + 7, spi_flow_rx_used(&flow));
+    spi_put_be16(b + 9, spi_flow_rx_unsent(&flow));
+    spi_put_be16(b + 11, PT_CAP);
+    spi_put_be16(b + 13, tx_used());
+    spi_put_be16(b + 15, PT_CAP);
+    spi_put_be16(b + 17, c_ok);
+    spi_put_be16(b + 19, c_size);
+    spi_put_be16(b + 21, c_crc);
+    spi_put_be16(b + 23, c_fmt);
+    spi_put_be16(b + 25, c_rx_drop);
+    spi_put_be16(b + 27, c_uart);
+    spi_put_be16(b + 29, c_blk_ok);
+    spi_put_be16(b + 31, c_blk_fail);
+    spi_put_be16(b + 33, c_rewind);
+    spi_put_be16(b + 35, c_hs_fail);
+    spi_put_be32(b + 37, (u32)PT_FW_BUILD);
+    up = co_tick_get() / 1000;
+    if (up > 0xFFFFFF)
+        up = 0xFFFFFF;
+    b[41] = (u8)(up >> 16);
+    b[42] = (u8)(up >> 8);
+    b[43] = (u8)up;
+    if (in->len == 1 && (in->data[0] & 1))
+        flags = (u8)(flags & (u8)~(SPI_FL_RX_OVF | SPI_FL_UART_ERR));
+    reply(SPI_CMD_STATUS, in->seq, b, SPI_STATUS_LEN);
+}
+
+AT_SPI
+static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
+{
+    GLOBAL_INT_DISABLE();
+    dma_done = 0;
+    dma_abort = 0;
+    dma_on = 1;
+    SPI1CON &= ~BIT(7);
+    SPI1CPND = BIT(16);
+    SPI1CON = (rxsel ? BIT(4) : 0) | BIT(1) | BIT(0);
+    SPI1DMAADR = DMA_ADR(ptr);
+    SPI1DMACNT = len;
+    SPI1CON |= BIT(7);
+    PHY_INT_HIGH();
+    GLOBAL_INT_RESTORE();
+}
+
+AT_SPI
+static void dma_stop_byte(void)
+{
+    GLOBAL_INT_DISABLE();
+    dma_on = 0;
+    SPI1CON &= ~BIT(7);
+    SPI1CPND = BIT(16);
+    SPI1CON = BIT(4) | BIT(1) | BIT(0);
+    SPI1CON |= BIT(7);
+    GLOBAL_INT_RESTORE();
+}
+
+static void result_up(u8 status)
+{
+    u8 b[7];
+    b[0] = SPI_BLK_PHASE_RESULT;
+    b[1] = status;
+    b[2] = dma_id;
+    spi_put_be16(b + 3, dma_len);
+    spi_put_be16(b + 5, flow.tx_expect);
+    prev_id = dma_id;
+    prev_st = status;
+    reply(SPI_CMD_BLK_UP, dma_seq, b, 7);
+}
+
+static void finish_dma(void)
+{
+    u8 status;
+    u16 got;
+
+    if (!dma_on && !dma_done && !dma_abort)
+        return;
+    if (!dma_done && !dma_abort) {
+        if ((u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
+            return;
+        dma_abort = 1;
+    }
+    if (dma_abort && !dma_done) {
+        dma_stop_byte();
+        c_blk_fail++;
+        err_code(dma_seq, SPI_ERR_BLK);
+        armed = 0;
+        return;
+    }
+    if (dma_dir == 1) {
+        got = spi_crc16(dma_ptr, dma_len);
+        if (got == dma_crc) {
+            tx_w = (u16)(tx_commit + dma_len);
+            tx_commit = tx_w;
+            spi_flow_tx_commit(&flow, dma_len);
+            status = SPI_BLK_ST_OK;
+            c_blk_ok++;
+        } else {
+            status = SPI_BLK_ST_CRC;
+            c_blk_fail++;
+        }
+        dma_stop_byte();
+        result_up(status);
+        armed = 0;
+        return;
+    }
+    dma_stop_byte();
+    spi_flow_rx_emit(&flow, dma_len, 1);
+    {
+        u8 b[7];
+        b[0] = SPI_BLK_PHASE_RESULT;
+        b[1] = SPI_BLK_ST_OK;
+        b[2] = dma_id;
+        spi_put_be16(b + 3, flow.rx_next - dma_len);
+        spi_put_be16(b + 5, dma_len);
+        reply(SPI_CMD_BLK_DN, dma_seq, b, 7);
+    }
+    c_blk_ok++;
+    armed = 0;
+}
+
+static void on_blk_up(const spi_frame_t *in)
+{
+    u8 sub, id;
+    u16 tx_off, blen, crc;
+    u16 space;
+    u8 b[9];
+
+    if (in->len < 1) {
+        err_code(in->seq, SPI_ERR_BAD_LEN);
+        return;
+    }
+    sub = in->data[0];
+    if (sub == SPI_BLK_GO) {
+        if (in->len < 2) {
+            err_code(in->seq, SPI_ERR_BAD_LEN);
+            return;
+        }
+        id = in->data[1];
+        if (!armed || id != arm_id) {
+            u8 e[2];
+            e[0] = SPI_ERR_BLK;
+            e[1] = id;
+            reply_err(in->seq, e, 2);
+            return;
+        }
+        dma_id = id;
+        dma_len = arm_len;
+        dma_crc = arm_crc;
+        dma_seq = in->seq;
+        dma_dir = 1;
+        dma_ptr = tx_mem + (tx_commit & PT_MASK);
+        dma_t0 = co_tick_get();
+        dma_kick(dma_ptr, dma_len, 1);
+        return;
+    }
+    if (sub != SPI_BLK_ARM || in->len < 8) {
+        err_code(in->seq, SPI_ERR_BAD_LEN);
+        return;
+    }
+    id = in->data[1];
+    tx_off = spi_get_be16(in->data + 2);
+    blen = spi_get_be16(in->data + 4);
+    crc = spi_get_be16(in->data + 6);
+    if (blen == 0 || blen > SPI_BLK_MAX) {
+        err_code(in->seq, SPI_ERR_TOO_BIG);
+        return;
+    }
+    if (tx_off != flow.tx_expect) {
+        err_off(in->seq);
+        return;
+    }
+    if (dma_on) {
+        err_code(in->seq, SPI_ERR_BUSY);
+        return;
+    }
+    space = tx_contig();
+    if (blen > space) {
+        u8 e[3];
+        e[0] = SPI_ERR_BUSY;
+        spi_put_be16(e + 1, space);
+        reply_err(in->seq, e, 3);
+        return;
+    }
+    armed = 1;
+    arm_id = id;
+    arm_len = blen;
+    arm_crc = crc;
+    b[0] = SPI_BLK_PHASE_ARM;
+    b[1] = SPI_BLK_ST_OK;
+    b[2] = id;
+    spi_put_be16(b + 3, blen);
+    spi_put_be16(b + 5, flow.tx_expect);
+    b[7] = prev_id;
+    b[8] = prev_st;
+    reply(SPI_CMD_BLK_UP, in->seq, b, 9);
+}
+
+static void on_blk_dn(const spi_frame_t *in)
+{
+    u8 sub, id;
+    u16 rx_ack, max_len, blen, contig;
+    int rewind = 0;
+    u8 b[11];
+    u16 idx;
+
+    if (in->len < 1) {
+        err_code(in->seq, SPI_ERR_BAD_LEN);
+        return;
+    }
+    sub = in->data[0];
+    if (sub == SPI_BLK_GO) {
+        if (in->len < 2) {
+            err_code(in->seq, SPI_ERR_BAD_LEN);
+            return;
+        }
+        id = in->data[1];
+        if (!armed || id != arm_id || arm_len == 0) {
+            u8 e[2];
+            e[0] = SPI_ERR_BLK;
+            e[1] = id;
+            reply_err(in->seq, e, 2);
+            return;
+        }
+        dma_id = id;
+        dma_len = arm_len;
+        dma_seq = in->seq;
+        dma_dir = 2;
+        dma_t0 = co_tick_get();
+#if PT_BLK_DN_PAD
+        dn_pad_mem[0] = 0xA5;
+        {
+            u16 i;
+            for (i = 0; i < arm_len; i++)
+                dn_pad_mem[1 + i] = rx_mem[(rx_r + (u16)(flow.rx_next - flow.rx_base) + i) & PT_MASK];
+        }
+        dma_ptr = dn_pad_mem;
+        dma_kick(dma_ptr, (u16)(arm_len + 1), 0);
+#else
+        idx = (u16)(rx_r + (u16)(flow.rx_next - flow.rx_base));
+        dma_ptr = rx_mem + (idx & PT_MASK);
+        dma_kick(dma_ptr, arm_len, 0);
+#endif
+        return;
+    }
+    if (sub != SPI_BLK_ARM || in->len < 6) {
+        err_code(in->seq, SPI_ERR_BAD_LEN);
+        return;
+    }
+    id = in->data[1];
+    rx_ack = spi_get_be16(in->data + 2);
+    max_len = spi_get_be16(in->data + 4);
+    if (max_len == 0 || max_len > SPI_BLK_MAX) {
+        err_code(in->seq, SPI_ERR_TOO_BIG);
+        return;
+    }
+    sync_rx_end();
+    {
+        u16 old_base = flow.rx_base;
+        if (spi_flow_rx_ack(&flow, rx_ack, &rewind) != 0) {
+            err_off(in->seq);
+            return;
+        }
+        rx_drop_prefix(old_base);
+    }
+    spi_flow_rx_restart(&flow, rx_ack);
+    sync_rx_end();
+    blen = spi_flow_rx_unsent(&flow);
+    if (blen > max_len)
+        blen = max_len;
+    idx = (u16)(rx_r + (u16)(flow.rx_next - flow.rx_base));
+    contig = (u16)(PT_CAP - (idx & PT_MASK));
+    if (blen > contig)
+        blen = contig;
+    if (blen == 0) {
+        b[0] = SPI_BLK_PHASE_ARM;
+        b[1] = SPI_BLK_ST_EMPTY;
+        b[2] = id;
+        spi_put_be16(b + 3, rx_ack);
+        spi_put_be16(b + 5, 0);
+        spi_put_be16(b + 7, 0);
+        spi_put_be16(b + 9, 0);
+        reply(SPI_CMD_BLK_DN, in->seq, b, 11);
+        armed = 0;
+        return;
+    }
+    armed = 1;
+    arm_id = id;
+    arm_len = blen;
+    arm_crc = spi_crc16(rx_mem + (idx & PT_MASK), blen);
+    b[0] = SPI_BLK_PHASE_ARM;
+    b[1] = SPI_BLK_ST_OK;
+    b[2] = id;
+    spi_put_be16(b + 3, flow.rx_next);
+    spi_put_be16(b + 5, blen);
+    spi_put_be16(b + 7, arm_crc);
+    spi_put_be16(b + 9, (u16)(spi_flow_rx_unsent(&flow) - blen));
+    reply(SPI_CMD_BLK_DN, in->seq, b, 11);
+    (void)rewind;
+}
+
+AT_SPI
+static void flush_rings(u8 bits)
+{
+    GLOBAL_INT_DISABLE();
+    if (bits & SPI_FLUSH_TX) {
+        tx_uart = tx_commit;
+        tx_w = tx_commit;
+    }
+    if (bits & SPI_FLUSH_RX) {
+        rx_r = rx_w;
+        flow.rx_base = flow.rx_end;
+        flow.rx_next = flow.rx_end;
+    }
+    if ((bits & SPI_FLUSH_ZERO) == SPI_FLUSH_ZERO) {
+        rx_r = rx_w = 0;
+        tx_w = tx_commit = tx_uart = 0;
+        spi_flow_init(&flow);
+    }
+    GLOBAL_INT_RESTORE();
+}
+
+static void on_ctrl(const spi_frame_t *in)
+{
+    u8 sub;
+    u8 b[8];
+    u32 baud;
+
+    if (in->len < 1) {
+        err_code(in->seq, SPI_ERR_BAD_LEN);
+        return;
+    }
+    sub = in->data[0];
+    b[0] = sub;
+    b[1] = 0;
+    if (sub == SPI_CTRL_RESET) {
+        err_code(in->seq, SPI_ERR_NOT_SUPPORTED);
+        return;
+    }
+    if (sub == SPI_CTRL_BAUD) {
+        if (in->len < 5) {
+            err_code(in->seq, SPI_ERR_BAD_LEN);
+            return;
+        }
+        if (modem_state != 3 && modem_state != 4) {
+            err_code(in->seq, SPI_ERR_BUSY);
+            return;
+        }
+        baud = spi_get_be32(in->data + 1);
+        baud_target = baud;
+        baud_pending = 1;
+        modem_state = 2;
+        flags = (u8)(flags & (u8)~SPI_FL_MODEM_READY);
+        spi_put_be32(b + 2, baud ? baud : 921600);
+        reply(SPI_CMD_CTRL, in->seq, b, 6);
+        return;
+    }
+    if (sub == SPI_CTRL_FLUSH) {
+        u8 bits;
+        if (in->len < 2) {
+            err_code(in->seq, SPI_ERR_BAD_LEN);
+            return;
+        }
+        bits = in->data[1];
+        if ((bits & SPI_FLUSH_ZERO) && (bits & (SPI_FLUSH_TX | SPI_FLUSH_RX)) != (SPI_FLUSH_TX | SPI_FLUSH_RX)) {
+            err_code(in->seq, SPI_ERR_PARAM);
+            return;
+        }
+        flush_rings(bits);
+        spi_put_be16(b + 2, flow.tx_expect);
+        spi_put_be16(b + 4, flow.rx_base);
+        reply(SPI_CMD_CTRL, in->seq, b, 6);
+        return;
+    }
+    if (sub == SPI_CTRL_HINT) {
+        if (in->len < 3) {
+            err_code(in->seq, SPI_ERR_BAD_LEN);
+            return;
+        }
+        blk_hint = spi_get_be16(in->data + 1);
+        reply(SPI_CMD_CTRL, in->seq, b, 2);
+        return;
+    }
+    if (sub == SPI_CTRL_CLEAR) {
+        flags = (u8)(flags & (u8)~(SPI_FL_RX_OVF | SPI_FL_UART_ERR));
+        c_ok = c_size = c_crc = c_fmt = 0;
+        c_rx_drop = c_uart = c_blk_ok = c_blk_fail = 0;
+        c_rewind = c_hs_fail = 0;
+        reply(SPI_CMD_CTRL, in->seq, b, 2);
+        return;
+    }
+    err_code(in->seq, SPI_ERR_PARAM);
+}
+
+void pt_on_frame(const spi_frame_t *in)
+{
+    if (!in)
+        return;
+    if (in->cmd == SPI_CMD_STATUS) {
+        on_status(in);
+        return;
+    }
+    if (in->cmd == SPI_CMD_XFER) {
+        on_xfer(in);
+        return;
+    }
+    if (in->cmd == SPI_CMD_BLK_UP) {
+        on_blk_up(in);
+        return;
+    }
+    if (in->cmd == SPI_CMD_BLK_DN) {
+        on_blk_dn(in);
+        return;
+    }
+    if (in->cmd == SPI_CMD_CTRL) {
+        on_ctrl(in);
+        return;
+    }
+    if (in->cmd >= 3 && in->cmd <= 7) {
+        err_code(in->seq, SPI_ERR_BAD_CMD);
+        return;
+    }
+    err_code(in->seq, SPI_ERR_BAD_CMD);
+}
+
+static int pull_ok(void)
+{
+    u16 n = 0;
+    int got = 0;
+    while (rx_r != rx_w) {
+        u8 ch = rx_mem[rx_r & PT_MASK];
+        rx_r++;
+        n++;
+        if (hs_ok == 0 && ch == 'O')
+            hs_ok = 1;
+        else if (hs_ok == 1 && ch == 'K')
+            got = 1;
+        else
+            hs_ok = 0;
+    }
+    flow.rx_base = (u16)(flow.rx_base + n);
+    flow.rx_next = flow.rx_base;
+    flow.rx_end = (u16)(flow.rx_base + (u16)(rx_w - rx_r));
+    return got;
+}
+
+static void hs_send(const char *s)
+{
+    uart1_send_str(s);
+    hs_at = co_tick_get();
+    hs_ok = 0;
+}
+
+static void handshake(void)
+{
+    u32 now = co_tick_get();
+    if (modem_state == 3 || modem_state == 4)
+        return;
+    if (modem_state == 0) {
+        if ((u32)(now - boot_at) < PT_BOOT_MS)
+            return;
+        uart_baud = 115200;
+        uart1_set_baud(115200);
+        modem_state = 1;
+        hs_step = 0;
+        hs_send("AT\r");
+        return;
+    }
+    if (pull_ok()) {
+        if (modem_state == 1 && hs_step == 0) {
+            modem_state = 2;
+            hs_step = 1;
+            hs_send("AT+IPR=921600\r");
+            return;
+        }
+        if (modem_state == 2 && hs_step == 1) {
+            uart_baud = 921600;
+            uart1_set_baud(921600);
+            hs_step = 2;
+            hs_send("AT\r");
+            return;
+        }
+        if (hs_step == 2 || hs_step == 3) {
+            rx_r = rx_w = 0;
+            flow.rx_base = flow.rx_next = flow.rx_end = 0;
+            flow.hist = 0;
+            modem_state = 3;
+            flags = (u8)(flags | SPI_FL_MODEM_READY);
+            return;
+        }
+    }
+    if ((u32)(now - hs_at) < 1500)
+        return;
+    if (modem_state == 1 && hs_step == 0) {
+        uart_baud = 921600;
+        uart1_set_baud(921600);
+        modem_state = 2;
+        hs_step = 3;
+        hs_send("AT\r");
+        return;
+    }
+    c_hs_fail++;
+    modem_state = 4;
+}
+
+static void baud_job(void)
+{
+    if (!baud_pending)
+        return;
+    if (hs_step == 10) {
+        if (!pull_ok()) {
+            if ((u32)(co_tick_get() - hs_at) < 1500)
+                return;
+            baud_pending = 0;
+            c_hs_fail++;
+            modem_state = 3;
+            uart1_set_baud(uart_baud);
+            return;
+        }
+        if (baud_target == 0)
+            baud_target = 921600;
+        uart_baud = baud_target;
+        uart1_set_baud(uart_baud);
+        hs_step = 11;
+        hs_send("AT\r");
+        return;
+    }
+    if (hs_step == 11) {
+        if (pull_ok()) {
+            baud_pending = 0;
+            modem_state = 3;
+            return;
+        }
+        if ((u32)(co_tick_get() - hs_at) < 1500)
+            return;
+        baud_pending = 0;
+        c_hs_fail++;
+        modem_state = 3;
+    }
+}
+
+static void uart_tx(void)
+{
+    u16 n = 0;
+    if (modem_state != 3)
+        return;
+    while (tx_uart != tx_commit && n < 32) {
+        uart1_send_byte(tx_mem[tx_uart & PT_MASK]);
+        tx_uart++;
+        n++;
+    }
+}
+
+void pt_init(void)
+{
+    memset(&flow, 0, sizeof flow);
+    rx_w = rx_r = 0;
+    tx_w = tx_commit = tx_uart = 0;
+    flags = 0;
+    modem_state = 0;
+    uart_baud = 115200;
+    boot_at = co_tick_get();
+    prev_st = SPI_BLK_ST_NONE;
+}
+
+static void baud_start(void)
+{
+    char cmd[28];
+    u32 baud = baud_target ? baud_target : 921600;
+    snprintf(cmd, sizeof cmd, "AT+IPR=%u\r", (unsigned)baud);
+    modem_state = 2;
+    flags = (u8)(flags & (u8)~SPI_FL_MODEM_READY);
+    hs_step = 10;
+    hs_send(cmd);
+}
+
+void pt_poll(void)
+{
+    finish_dma();
+    if (baud_pending && hs_step < 10)
+        baud_start();
+    if (baud_pending)
+        baud_job();
+    else
+        handshake();
+    uart_tx();
+    if (pt_want_int())
+        PHY_INT_HIGH();
+}
+
+void pt_note_decode(int dec)
+{
+    if (dec == 0) {
+        if (c_ok != 0xFFFF)
+            c_ok++;
+        return;
+    }
+    if (dec == SPI_DEC_CRC) {
+        if (c_crc != 0xFFFF)
+            c_crc++;
+    } else if (dec == SPI_DEC_LEN) {
+        if (c_size != 0xFFFF)
+            c_size++;
+    } else {
+        if (c_fmt != 0xFFFF)
+            c_fmt++;
+    }
+}
+

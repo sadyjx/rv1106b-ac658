@@ -6,7 +6,6 @@
 #include "port_ctp.h"
 #include "port_tft.h"
 #include "port_uart1.h"
-#include "mqtt_client.h"
 #include "port_ws2812.h"
 #include "port_spi_master.h"
 #include "port_spi_slave.h"

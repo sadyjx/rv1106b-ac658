@@ -1,3 +1,5 @@
+本文件是 v1。现行协议是 v2，见 `docs/passthrough_protocol.md`。v1 的 PUB / BULK / DOWN / CFG / IMG 已从固件删除。
+
 # AB5682C SPI 从机协议
 
 RV1106 做主机，AB5682C（本仓库）做 SPI1 从机。一次 CS 拉低是一帧，帧长固定 64 字节。从机在这次事务里移出的是**上一次**准备好的回复。本帧收完后，主循环 `spi_slave_drain()` 才组回复、装进发送缓冲，然后拉高 PHY_INT，给下一次事务用。两帧之间至少留 1 ms，并且要等 PHY_INT 变高再开下一帧。主循环若正卡在串口转发里，PHY_INT 会晚于 1 ms。

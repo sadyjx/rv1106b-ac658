@@ -256,7 +256,7 @@ OBJS := \
 	Output/obj/projects/AB5682C_240/plugin/multi_lang.o \
 	Output/obj/projects/AB5682C_240/plugin/plugin.o \
 	Output/obj/projects/AB5682C_240/port/at_parser.o \
-	Output/obj/projects/AB5682C_240/port/mqtt_client.o \
+	Output/obj/projects/AB5682C_240/port/port_pt.o \
 	Output/obj/projects/AB5682C_240/port/port_ctp.o \
 	Output/obj/projects/AB5682C_240/port/port_key.o \
 	Output/obj/projects/AB5682C_240/port/port_mute.o \
@@ -1186,9 +1186,9 @@ Output/obj/projects/AB5682C_240/port/at_parser.o: port/at_parser.c
 	mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
-Output/obj/projects/AB5682C_240/port/mqtt_client.o: port/mqtt_client.c
+Output/obj/projects/AB5682C_240/port/port_pt.o: port/port_pt.c
 	mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+	$(CC) $(CFLAGS) $(INCLUDES) -DPT_FW_BUILD=0x$(shell git -C $(AC658) rev-parse --short=8 HEAD) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 Output/obj/projects/AB5682C_240/port/port_ctp.o: port/port_ctp.c
 	mkdir -p $(dir $@)

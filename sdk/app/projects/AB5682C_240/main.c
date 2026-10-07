@@ -1,4 +1,5 @@
 #include "include.h"
+#include "port_pt.h"
 
 //320x385 60Hz 数据量为14.784MByte
 const u8 tbl_despi_clk1[] = {
@@ -122,7 +123,7 @@ static void app_loop(void)
 
         //1) 收。模块回什么就转发什么, 同时喂给解析层, 打成 [RX]/[LINE] 那些行;
         //   解析出来的行再转给状态机判读。
-        uart1_rx_pump();
+        pt_poll();
 
         //2) SPI 从机走一步。和上面那句是**同一个模式** —— 中断只收发字节, 主循环再处理:
         //   mode0: 中断把字节塞进环, 这里搬空、切帧、帧尾对齐回包。
@@ -167,7 +168,7 @@ static void app_loop(void)
 #endif
 
         //5) 状态机走一步。发指令、超时、重试都在它自己肚子里, 它自己比 tick。
-        mqtt_task();
+        pt_poll();
 
         tick_now = co_tick_get();
 
@@ -298,7 +299,6 @@ int main(void)
     //        5ms 定时开起来了(bsp_sys.c:541), 不依赖 func_run() 有没有在跑。
     printf("uart1\n");
 #if UART1_EN
-    mqtt_client_init();                 //挂解析层 + 状态机的行回调(必须在 uart1_init() 之前, 见 port_uart1.h)
     uart1_init(UART1_BAUD_DEFAULT);
 
     //SPI 从机初始化。**SPI_DEMO_EN = 0 时这一句是唯一的调用点** —— 从机不再有自己的死循环,

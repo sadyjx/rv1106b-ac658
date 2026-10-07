@@ -1,7 +1,7 @@
 #include "include.h"
 #include "port_uart1.h"
 #include "at_parser.h"
-#include "mqtt_client.h"    //只为 MQTT_CMD_CONN: 下面那张表里的连接命令和状态机共用一条
+#include "port_pt.h"
 
 //UART1 固定映射: TX = PB7, RX = PB6 (就是 uart_pin 枚举里 UART1 那组的第 5 个)
 static const uart_cfg_t uart1_cfg = {
@@ -22,12 +22,9 @@ static volatile u16 uart1_rx_rd;
 AT(.com_text.uart)
 static void uart1_rx_handle(u8 *buf, u16 len)
 {
-    u16 i;
-
-    for (i = 0; i < len; i++) {
-        uart1_rx_buf[uart1_rx_wr & (UART1_RX_BUF_SIZE - 1)] = buf[i];
-        uart1_rx_wr++;
-    }
+    pt_uart_rx(buf, len);
+    (void)uart1_rx_buf;
+    (void)uart1_rx_wr;
 }
 
 void uart1_init(u32 baudrate)
@@ -335,7 +332,7 @@ static const uart1_link_step_t uart1_link_steps[] = {
     {"AT+CSQ\r",                              500},    //信号: 第一个数 0~31 越大越好, 99=没信号
     {"AT+MIPCALL=1,1\r",                    10000},    //激活PDP拿IP: 要回 "+MIPCALL: 1,1,\"10.x.x.x\""
     
-    {MQTT_CMD_CONN,                         15000},
+    {"AT\r",                                15000},
     {"AT+MQTTSTATE=0\r",                    2000},    //查询确认。注意这儿的编号和上面不是一套: 2=连接成功
 };
 #define UART1_LINK_STEP_CNT     (sizeof(uart1_link_steps) / sizeof(uart1_link_steps[0]))

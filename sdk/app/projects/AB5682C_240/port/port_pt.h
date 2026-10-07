@@ -1,0 +1,26 @@
+#ifndef _PORT_PT_H
+#define _PORT_PT_H
+
+#include "include.h"
+#include "spi_proto.h"
+
+// 1：BLK_DN 原始突发前多发一个 0xA5，主机多打一个时钟并丢掉。默认关。
+#ifndef PT_BLK_DN_PAD
+#define PT_BLK_DN_PAD 0
+#endif
+
+#ifndef PT_FW_BUILD
+#define PT_FW_BUILD 0
+#endif
+
+void pt_init(void);
+void pt_note_decode(int dec);
+void pt_poll(void);
+void pt_on_frame(const spi_frame_t *in);
+
+void pt_uart_rx(const u8 *buf, u16 len);
+u8   pt_dma_active(void);
+void pt_dma_on_cs(u8 cs_high);
+u8   pt_want_int(void);
+
+#endif

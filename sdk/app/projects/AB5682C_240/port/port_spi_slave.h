@@ -14,8 +14,7 @@ u16  spi_slave_frame_take(const u8 **buf, u32 *seq);
 
 void spi_slave_log(void);
 
-#if SPI_PROTO_MODE
-void spi_slave_down_push(const u8 *buf, u16 len);
-#endif
+void spi_slave_reply(u8 cmd, u16 seq, const u8 *data, u16 len);
+void spi_slave_reply_err(u16 seq, const u8 *data, u16 len);
 
 #endif
