@@ -69,9 +69,9 @@
     <strong>已实现、本次上行已通过。</strong>
     RV1106 用 SPI 把一句 ASCII 交给 AB5682C，658 用 <code>AT+MQTTPUB</code> 发给 ML307Y，远端订阅端收到了和 probe 打印完全相同的 token。
   </div>
-  <div class="card bad">
-    <strong>下行代码有，本次未通过。</strong>
-    658 连上后会订阅 <code>watch/ab5682c/down</code>。2026-10-07 连续两次向该主题发布 <code>down-e2e-1</code>，调试口打印完 <code>+MQTTURC: "publish"...</code> 后立刻 <code>GIE-DIS in Flash</code> 并 <code>Halt</code>，随后看门狗复位。<code>--down</code> 在 Halt 窗口里读到全 0，正文没有回到 1106。
+  <div class="card ok">
+    <strong>下行已通过（2026-10-07 16:49，烧录 e105f56 之后）。</strong>
+    658 订阅 <code>watch/ab5682c/down</code>。远端发布 <code>down-e2e-1</code> 后，调试口打出 <code>+MQTTURC: "publish"...</code>，没有 <code>GIE-DIS in Flash</code> / <code>Halt</code>。<code>--down</code> 得到 <code>cmd=0x85</code>、<code>down text: down-e2e-1</code>、退出码 0。早前的 Halt 是关中断后仍在 Flash 取指，临界区已改到 SRAM。
   </div>
   <div class="card warn">
     <strong>HTTP 未实现。</strong>
@@ -96,8 +96,8 @@
     </tr>
     <tr>
       <td>MQTT 下行 <code>watch/ab5682c/down</code></td>
-      <td>有订阅和 2 槽队列，实测把 MCU 打停</td>
-      <td>每槽最多 54 字节。队列深度 2。主机用 <code>DOWN</code> 取走一槽。见文末实测。</td>
+      <td>已实现，2026-10-07 16:49 通过</td>
+      <td>每槽最多 54 字节。队列深度 2，多出来的丢弃并计 <code>drop</code>。空载荷不入队。AT 单行超过 128 字节会 <code>OVERFLOW</code>，整行不入队。</td>
     </tr>
     <tr>
       <td>HTTP</td>
@@ -139,7 +139,7 @@ adb -s 7e75af16f36c01db push /tmp/ac658_spi_probe /tmp/ac658_spi_probe</pre>
   </ul>
 
   <h2>时序</h2>
-  <p>实线是上行，本次已走通。虚线是下行，模组能把消息送到 658 的 AT 口，当前固件在收下 URC 时 Halt。</p>
+  <p>实线是上行和下行，2026-10-07 16:49 都已走通。早一版固件在第 9 步 Halt，现行固件把入队放在 SRAM，不再停机。</p>
   <svg viewBox="0 0 1000 620" role="img" aria-label="五条泳道的时序图">
     <rect width="1000" height="620" fill="#fff"/>
     <g font-family="Segoe UI, Noto Sans SC, sans-serif" font-size="14">
@@ -181,7 +181,7 @@ adb -s 7e75af16f36c01db push /tmp/ac658_spi_probe /tmp/ac658_spi_probe</pre>
       <polygon points="250,370 260,365 260,375" fill="#8a5a00"/>
       <text x="350" y="362" text-anchor="middle">6 +MQTTPUB / OK</text>
 
-      <text x="500" y="430" text-anchor="middle" fill="#8b2942" font-weight="700">下行（当前固件会 Halt，本次未通过）</text>
+      <text x="500" y="430" text-anchor="middle" fill="#0f6b4c" font-weight="700">下行（2026-10-07 16:49 已通过）</text>
       <line x1="870" y1="470" x2="660" y2="470" stroke="#8b2942" stroke-width="1.6" stroke-dasharray="6 4"/>
       <polygon points="660,470 670,465 670,475" fill="#8b2942"/>
       <text x="765" y="462" text-anchor="middle">7 发布到 down 主题</text>
@@ -190,7 +190,7 @@ adb -s 7e75af16f36c01db push /tmp/ac658_spi_probe /tmp/ac658_spi_probe</pre>
       <text x="555" y="512" text-anchor="middle">8 蜂窝网送到模组</text>
       <line x1="450" y1="570" x2="250" y2="570" stroke="#8b2942" stroke-width="1.6" stroke-dasharray="6 4"/>
       <polygon points="250,570 260,565 260,575" fill="#8b2942"/>
-      <text x="350" y="562" text-anchor="middle">9 +MQTTURC 后 MCU Halt</text>
+      <text x="350" y="562" text-anchor="middle">9 入队，1106 --down 取回</text>
     </g>
   </svg>
 
@@ -250,9 +250,9 @@ exit:0</pre>
     </li>
   </ol>
 
-  <h3>下行（先看警告）</h3>
-  <div class="card bad">
-    2026-10-07 同一条消息连续两次都让 658 在打印 URC 后 Halt，然后看门狗复位。复位后 SPI 会恢复，MQTT 要重新走到 <code>mqtt-up</code>，刚才的下行正文不会留下来。在这个 Halt 修好之前，不要把下面两步当成通过项，也不要在正在做别的测试时发下行主题。
+  <h3>下行</h3>
+  <div class="card ok">
+    2026-10-07 上午那版固件会在 URC 之后 Halt。e105f56 把关中断入队改到 SRAM 之后，16:49 的复测已经取回正文。下面两步就是通过标准。
   </div>
   <ol class="steps">
     <li>
@@ -262,16 +262,11 @@ exit:0</pre>
   -i e2e-pub -t 'watch/ab5682c/down' -m 'down-e2e-1'</pre>
     </li>
     <li>
-      <div class="where">调试口若走完当前固件，会停在下面这一段，而不是打出“已入队”。</div>
-      <pre>[RX 64] ... +MQTTURC: "publish",0,0,"watch/ab5682c/down",10,10,down-e2e-1
-[LINE] MQTTURC "+MQTTURC: "publish",0,0,"watch/ab5682c/down",10,10,down-e2e-1"
-ERROR ======&gt; GIE-DIS in Flash: 1 24200 10014c00
-ERRNO: 1
-&lt;&lt;&lt; Halt &gt;&gt;&gt;: 8001</pre>
-      <p>随后串口会出现 <code>WDT reset</code> 和重新启动。Halt 期间 1106 执行：</p>
+      <div class="where">调试口应留下 URC，并且没有 Halt。然后在 1106 上取走。</div>
+      <pre>[LINE] MQTTURC "+MQTTURC: "publish",0,0,"watch/ab5682c/down",10,10,down-e2e-1"</pre>
       <pre>adb -s 7e75af16f36c01db shell \
   '/tmp/ac658_spi_probe -s 100000 --down -n 1 -w 50; echo exit:$?'</pre>
-      <p>本次实际输出是 <code>reply: discarded (bad magic)</code>、<code>down: FAIL</code>、<code>exit:2</code>，MISO 为全 0。修好之后的预期才是 <code>reply: match seq=1 cmd=0x85</code> 以及 <code>down text: down-e2e-1</code>。队列空时则是 <code>cmd=0x85 len=0</code> 和 <code>down: empty</code>，那只说明槽里没有数据。</p>
+      <p>16:49 实测：<code>reply: match seq=1 cmd=0x85 len=10</code>、<code>down text: down-e2e-1</code>、<code>exit:0</code>。队列空时是 <code>cmd=0x85 len=0</code> 和 <code>down: empty</code>。</p>
     </li>
   </ol>
 
@@ -284,7 +279,7 @@ ERRNO: 1
     </tr>
     <tr>
       <td>下行</td>
-      <td>本次未通过。通过标准留到 Halt 消失之后：调试口留下 URC 且不 Halt，<code>--down</code> 打出 <code>down text:</code> 与发布正文一致。</td>
+      <td>调试口留下 URC 且不 Halt，<code>--down</code> 打出与发布正文一致的 <code>down text:</code>。16:49 已达到。</td>
     </tr>
     <tr>
       <td>HTTP</td>
@@ -317,7 +312,7 @@ ERRNO: 1
     </tr>
     <tr>
       <td>MISO 全 0，<code>bad magic</code></td>
-      <td>从机没在应答。本次下行 URC 之后就是这样，紧跟着调试口 <code>Halt</code>，再过几秒 <code>WDT reset</code>。等启动完成，用 <code>--ping -n 2</code> 看到 <code>cmd=0x81</code> 后再测。</td>
+      <td>从机没在应答。旧固件在下行 URC 之后会 <code>Halt</code> 再 <code>WDT reset</code>。现行固件不应再出现 <code>GIE-DIS in Flash</code>。若仍全 0，等启动完成，用 <code>--ping -n 2</code> 看到 <code>cmd=0x81</code> 后再测。</td>
     </tr>
     <tr>
       <td>第一拍 <code>no previous request yet</code></td>
@@ -333,10 +328,12 @@ ERRNO: 1
     <p>调试口：<code>[MQTT] PUB raw topic=watch/ab5682c/data len=22</code>，<code>+MQTTPUB: 0,6607,44</code>，<code>OK</code>，<code>[MQTT] PUB n=0 acked, mid=6607</code>。</p>
     <p>另一台 MQTT 客户端（client id 用了 <code>e2e-monitor-&lt;pid&gt;</code>，不是模组那个 id）订 <code>watch/ab5682c/data</code>，收到一行：<code>watch/ab5682c/data e2e seq=1 t=1610066561</code>。</p>
   </div>
-  <div class="card bad">
-    <p><strong>下行未通过，且能复现。</strong> 两次在 <code>mqtt-up</code> 之后向 <code>watch/ab5682c/down</code> 发布 <code>down-e2e-1</code>。调试口都先打出</p>
-    <pre>+MQTTURC: "publish",0,0,"watch/ab5682c/down",10,10,down-e2e-1</pre>
-    <p>然后同样的 <code>ERROR ======&gt; GIE-DIS in Flash: 1 24200 10014c00</code>、<code>ERRNO: 1</code>、<code>&lt;&lt;&lt; Halt &gt;&gt;&gt;: 8001</code>。紧接着的 <code>--down</code> 得到全 0 和退出码 2。看门狗复位后 <code>--ping</code> 恢复为 <code>0x81</code>，<code>STATUS</code> 计数从 0 重新累加，并再次走到 <code>mqtt-up</code>。第二次复位前的 <code>down</code> 仍是 0，说明正文没有留在队列里交给 1106。</p>
+  <div class="card ok">
+    <p><strong>2026-10-07 16:49 复测（已烧 e105f56 / 81b19d2 的 app.dcf）。下行通过。</strong></p>
+    <p>进测时调试口已在打 <code>[HB] t=950502</code>，启动横幅不在缓冲里，因此没有当场看到 <code>sram remain=0x1024</code>。链路状态是 <code>link=mqtt-up mqtt=1 csq=31/99</code>。全程没有 <code>GIE-DIS in Flash</code>、<code>Halt</code>、<code>WDT reset</code>。</p>
+    <p>PING：<code>cmd=0x81</code>，退出码 0。上行 token <code>e2e seq=1 t=1610080043</code>，SPI <code>0x83</code>，调试口 <code>[MQTT] PUB raw ... len=22</code> 和 <code>[MQTT] PUB n=0 acked, mid=32799</code>，订阅端收到同一句。</p>
+    <p>下行 <code>down-e2e-1</code>：URC 后 <code>cmd=0x85 len=10</code>，<code>down text: down-e2e-1</code>，退出码 0。连续 <code>q1</code> <code>q2</code> <code>q3</code>：<code>drop=1 down=2</code>，取回 <code>q1</code>、<code>q2</code>，第三条 <code>down: empty</code>。空载荷 URC 长度为 0，不入队。54 个 <code>D</code> 原样取回。80 个 <code>L</code> 使 AT 行超过 128 字节，调试口 <code>[LINE] OVERFLOW</code>，队列仍空，没有停机。</p>
+    <p>收图：256 字节 100 kHz 与 1 MHz 首轮各 19/20（一次 GO 时 ARM 应答还是空帧 <code>cmd=0</code>），复测都是 20/20。2047 字节 1 MHz 为 5/5。4 字节短帧之后 <code>size_err</code> 从 0 变成 1，随后 PING 仍是 <code>0x81</code>。</p>
   </div>
   <p>HTTP 没有命令可跑，本次未测。</p>
 </main>
