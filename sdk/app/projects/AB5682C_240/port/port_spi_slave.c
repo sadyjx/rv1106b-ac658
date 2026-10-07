@@ -313,10 +313,16 @@ void spi_slave_test(void)
 
 #if SPI_PROTO_MODE
 
+/* 关中断助手必须单独成函数留在 SRAM。同文件里的 Flash 函数会把 static 函数内联进去。 */
+#define AT_SPI __attribute__((section(".com_text.spi"), noinline))
+
 /*
  * 中断只收发字节（proto_rx_byte / proto_commit，放在 .com_text.isr）。
  * 校验、命令、MQTT 都在主循环 spi_slave_drain() 里做。
  * 以前 proto_svc / proto_finish 在 Flash，中断一调用就 Halt（IRQ in Flash）。
+ * 关中断之后仍在 Flash 里取指会 Halt（GIE-DIS in Flash）。因此凡是
+ * GLOBAL_INT_DISABLE 到 GLOBAL_INT_RESTORE 之间要执行的代码，都放在
+ * .com_text.spi，并且在恢复中断之后才返回 Flash。
  * 回复装进 tx[] 之后拉 PHY_INT，主机应等这根线再开下一帧。
  */
 #define DOWN_SLOTS  2
@@ -370,12 +376,44 @@ static volatile u8 img_abort;
 static volatile u8 img_saw_low;
 static u32 img_t0;
 
+AT_SPI
 static void proto_arm_int(void)
 {
     if (tx_cmd || down_n)
         PHY_INT_HIGH();
     else
         PHY_INT_LOW();
+}
+
+/* 装 tx[] 的时候 SPI 中断正在把 tx[] 移出去。关中断到恢复必须整段留在 SRAM。 */
+AT_SPI
+static void crit_tx_install(const u8 *src, u8 cmd)
+{
+    GLOBAL_INT_DISABLE();
+    memcpy(tx, src, SPI_FRAME_SIZE);
+    tx_cmd = cmd;
+    tx_pos = 0;
+    SPI1BUF = tx[0];
+    proto_arm_int();
+    GLOBAL_INT_RESTORE();
+}
+
+AT_SPI
+static void crit_drop(void)
+{
+    GLOBAL_INT_DISABLE();
+    st_drop++;
+    GLOBAL_INT_RESTORE();
+}
+
+AT_SPI
+static void crit_rearm_tx(void)
+{
+    GLOBAL_INT_DISABLE();
+    tx_pos = 0;
+    SPI1BUF = tx[0];
+    proto_arm_int();
+    GLOBAL_INT_RESTORE();
 }
 
 static void proto_load(const spi_frame_t *f)
@@ -392,13 +430,7 @@ static void proto_load(const spi_frame_t *f)
     } else {
         cmd = f->cmd;
     }
-    GLOBAL_INT_DISABLE();
-    memcpy(tx, tmp, SPI_FRAME_SIZE);
-    tx_cmd = cmd;
-    tx_pos = 0;
-    SPI1BUF = tx[0];
-    proto_arm_int();
-    GLOBAL_INT_RESTORE();
+    crit_tx_install(tmp, cmd);
 }
 
 static void proto_mark(u8 cmd, u16 seq, u16 len, u8 err)
@@ -508,12 +540,45 @@ static void proto_publish(const u8 *data, u16 len, u8 from_bulk, u16 seq, u8 req
     proto_ok(req, seq, 0, 0);
 }
 
+AT_SPI
 static void img_hw_byte(void)
 {
     img_mode = 0;
     SPI1CON = BIT(4) | BIT(1) | BIT(0);
     SPI1CPND = BIT(16);
     SPI1CON |= BIT(7);
+}
+
+AT_SPI
+static void crit_img_kick(u16 len)
+{
+    GLOBAL_INT_DISABLE();
+    img_done = 0;
+    img_abort = 0;
+    img_saw_low = 0;
+    img_mode = 1;
+    SPI1CON &= ~BIT(7);
+    SPI1CPND = BIT(16);
+    SPI1CON = BIT(4) | BIT(1) | BIT(0);
+    SPI1DMAADR = DMA_ADR(img_buf);
+    SPI1DMACNT = len;
+    SPI1CON |= BIT(7);
+    PHY_INT_HIGH();
+    GLOBAL_INT_RESTORE();
+}
+
+AT_SPI
+static u8 crit_img_take(void)
+{
+    u8 bad;
+
+    GLOBAL_INT_DISABLE();
+    bad = (img_abort && !img_done) ? 1 : 0;
+    if (img_done && !img_saw_low)
+        bad = 1;
+    img_hw_byte();
+    GLOBAL_INT_RESTORE();
+    return bad;
 }
 
 static void img_result(u16 seq, u8 status)
@@ -529,20 +594,8 @@ static void img_result(u16 seq, u8 status)
 
 static void img_dma_start(void)
 {
-    GLOBAL_INT_DISABLE();
-    img_done = 0;
-    img_abort = 0;
-    img_saw_low = 0;
-    img_mode = 1;
-    SPI1CON &= ~BIT(7);
-    SPI1CPND = BIT(16);
-    SPI1CON = BIT(4) | BIT(1) | BIT(0);
-    SPI1DMAADR = DMA_ADR(img_buf);
-    SPI1DMACNT = img_len;
-    SPI1CON |= BIT(7);
+    crit_img_kick(img_len);
     img_t0 = co_tick_get();
-    PHY_INT_HIGH();
-    GLOBAL_INT_RESTORE();
     proto_mark(SPI_CMD_IMG, img_seq, img_len, 0);
 }
 
@@ -551,14 +604,9 @@ static void img_finish(void)
     u8 bad;
     u16 got;
 
-    GLOBAL_INT_DISABLE();
-    bad = (img_abort && !img_done) ? 1 : 0;
-    if (img_done && !img_saw_low)
-        bad = 1;
-    img_hw_byte();
-    GLOBAL_INT_RESTORE();
+    bad = crit_img_take();
     if (bad) {
-        st_drop++;
+        crit_drop();
         proto_fail(img_seq, SPI_ERR_IMG);
         return;
     }
@@ -666,9 +714,7 @@ static void proto_on_frame(const u8 *frm)
         err = SPI_ERR_BULK;
         rc = spi_bulk_asm_push(&bulk, in.data, in.len, &err);
         if (rc < 0) {
-            GLOBAL_INT_DISABLE();
-            st_drop++;
-            GLOBAL_INT_RESTORE();
+            crit_drop();
             proto_fail(in.seq, err);
             break;
         }
@@ -694,18 +740,11 @@ static void proto_finish_buf(const u8 *frm, u16 n)
     if (n != SPI_FRAME_SIZE) {
         if (n < SPI_FRAME_SIZE)
             st_short++;
-        else {
-            GLOBAL_INT_DISABLE();
-            st_drop++;
-            GLOBAL_INT_RESTORE();
-        }
+        else
+            crit_drop();
         proto_mark(0, 0, n, (n < SPI_FRAME_SIZE) ? 1 : 4);
         if (tx_pos < SPI_FRAME_SIZE) {
-            GLOBAL_INT_DISABLE();
-            tx_pos = 0;
-            SPI1BUF = tx[0];
-            proto_arm_int();
-            GLOBAL_INT_RESTORE();
+            crit_rearm_tx();
         } else {
             proto_empty();
         }
@@ -811,28 +850,48 @@ void spi_slave_isr(void)
     GLOBAL_INT_RESTORE();
 }
 
+AT_SPI
+static u8 crit_down_reserve(u8 *slot)
+{
+    GLOBAL_INT_DISABLE();
+    if (down_n >= DOWN_SLOTS) {
+        st_drop++;
+        GLOBAL_INT_RESTORE();
+        return 0;
+    }
+    *slot = down_w;
+    down_w = (u8)((down_w + 1) % DOWN_SLOTS);
+    GLOBAL_INT_RESTORE();
+    return 1;
+}
+
+AT_SPI
+static void crit_down_publish(void)
+{
+    GLOBAL_INT_DISABLE();
+    down_n++;
+    PHY_INT_HIGH();
+    GLOBAL_INT_RESTORE();
+}
+
+AT_SPI
 void spi_slave_down_push(const u8 *buf, u16 len)
 {
+    u8 tmp[DOWN_BYTES];
     u16 n;
+    u8 slot;
 
     if (!buf || len == 0)
         return;
     n = len;
     if (n > DOWN_BYTES)
         n = DOWN_BYTES;
-
-    GLOBAL_INT_DISABLE();
-    if (down_n >= DOWN_SLOTS) {
-        st_drop++;
-        GLOBAL_INT_RESTORE();
+    memcpy(tmp, buf, n);
+    if (!crit_down_reserve(&slot))
         return;
-    }
-    memcpy(down_q[down_w], buf, n);
-    down_len[down_w] = (u8)n;
-    down_w = (u8)((down_w + 1) % DOWN_SLOTS);
-    down_n++;
-    PHY_INT_HIGH();
-    GLOBAL_INT_RESTORE();
+    memcpy(down_q[slot], tmp, n);
+    down_len[slot] = (u8)n;
+    crit_down_publish();
 }
 
 void spi_slave_init(void)
@@ -879,6 +938,28 @@ void spi_slave_init(void)
     printf("frame=64 mode=%d cs_irq=%d\r\n", SPI_PROTO_MODE, (int)cs_irq_ok);
 }
 
+AT_SPI
+static u8 crit_peek_rx(u8 *idx, u16 *n_out)
+{
+    GLOBAL_INT_DISABLE();
+    if (!rx_ready) {
+        GLOBAL_INT_RESTORE();
+        return 0;
+    }
+    *idx = rx_ready_idx;
+    *n_out = rx_ready_n;
+    GLOBAL_INT_RESTORE();
+    return 1;
+}
+
+AT_SPI
+static void crit_release_rx(void)
+{
+    GLOBAL_INT_DISABLE();
+    rx_ready = 0;
+    GLOBAL_INT_RESTORE();
+}
+
 u16 spi_slave_drain(void)
 {
     u8 local[SPI_FRAME_SIZE];
@@ -902,22 +983,14 @@ u16 spi_slave_drain(void)
         }
         return 0;
     }
-    if (!rx_ready)
+    if (!crit_peek_rx(&idx, &n))
         return 0;
-
-    GLOBAL_INT_DISABLE();
-    if (!rx_ready) {
-        GLOBAL_INT_RESTORE();
-        return 0;
-    }
-    idx = rx_ready_idx;
-    n = rx_ready_n;
     copy = n;
     if (copy > SPI_FRAME_SIZE)
         copy = SPI_FRAME_SIZE;
+    /* ready 仍为 1 时中断不会改这一槽。 */
     memcpy(local, rx_q[idx], copy);
-    rx_ready = 0;
-    GLOBAL_INT_RESTORE();
+    crit_release_rx();
 
     proto_finish_buf(local, n);
     return 1;
