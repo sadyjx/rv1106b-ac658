@@ -271,10 +271,19 @@ OBJS := \
 DEPS := $(OBJS:.o=.d)
 
 .DELETE_ON_ERROR:
-.PHONY: all clean
+.PHONY: all clean check
 all: $(BINDIR)/app.dcf
 
+# 链接完成后查 ISR 是否叫进 Flash、Flash 函数是否自己关中断。失败则不打包 app.dcf。
+define RUN_FLASH_CHECK
+python3 $(AC658)/tools/check_flash_ram.py --elf $(BINDIR)/app.rv32 --map $(BINDIR)/map.txt --objdir $(OBJDIR) --src $(THIS)
+endef
+
+check: $(BINDIR)/app.rv32
+	$(RUN_FLASH_CHECK)
+
 $(BINDIR)/app.dcf: $(BINDIR)/app.bin $(BINDIR)/appxm.o
+	$(RUN_FLASH_CHECK)
 	cd $(BINDIR) && $(XMAKER) -b appxm.o
 	test -s $(BINDIR)/app.dcf
 	cd $(BINDIR) && $(XMAKER) -b download.xm
