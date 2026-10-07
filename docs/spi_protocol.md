@@ -181,7 +181,7 @@ GO 载荷至少 2 字节：`2`，同一个 id。
 
 从机把原始字节留在 RAM 里，直到下一次 ARM 覆盖。不发给 MQTT。
 
-主机仓库这次没改。联调时在现有 `ac658_spi_probe` 之外按上面四拍写即可，伪代码：
+主机探测在 RV1106 仓库 `tools/ac658_spi_probe`，交叉编译产物 `/tmp/ac658_spi_probe`。它不读 PHY_INT，用 `--gap`（默认 50 ms，不要用 `-w 1000`）代替。控制帧时钟是 `-s`（默认 100000），图像段是 `--img-hz`。伪代码：
 
 ```text
 spi_xfer(arm_frame)                 # 100 kHz，丢掉 MISO
@@ -191,6 +191,12 @@ wait PHY_INT
 cs_low(); spi_clock(raw, len); cs_high()   # 可换 500 kHz～1 MHz，忽略 MISO
 wait PHY_INT
 spi_xfer(ping_frame) -> img_result  # 回到 100 kHz
+```
+
+板上示例（先 `adb push` 到 `/tmp/ac658_spi_probe`）：
+
+```sh
+/tmp/ac658_spi_probe -s 100000 --img --len 256 --img-hz 100000 --gap 50 -n 1
 ```
 
 已知风险：手册没有从机 DMA 例程。写 `SPI1DMACNT` 在从机模式下是“武装”，还是会自己产生时钟，要以示波器为准。若第三拍 MISO 不是空闲、或结果帧的 `data[0]` 一直是 7，就先退回 100 kHz 全双工，不要把控制帧也放进 DMA。相对 100 kHz 逐字节，DMA 收图时 CPU 不再每字节进中断，64 字节约 5 ms 的中断开销会收成一次完成中断；1 MHz 下一截 2047 字节约 16 ms 时钟。控制帧仍是 100 kHz 全双工，吞吐提升只发生在图像那一段。
