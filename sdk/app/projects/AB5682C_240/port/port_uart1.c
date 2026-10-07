@@ -43,6 +43,16 @@ void uart1_init(u32 baudrate)
     bsp_uart_init(&uart1_cfg, baudrate, uart1_rx_handle);
 }
 
+void uart1_set_baud(u32 baudrate)
+{
+    if (baudrate == 0) {
+        baudrate = UART1_BAUD_DEFAULT;
+    }
+    uart1_rx_flush();
+    bsp_uart_baudrate_set(&uart1_cfg, baudrate);
+    uart1_rx_flush();
+}
+
 void uart1_send_byte(u8 dat)
 {
     bsp_uart_send_byte(&uart1_cfg, (char)dat);

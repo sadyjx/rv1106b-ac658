@@ -546,6 +546,102 @@ static void mqtt_pub_send(void)
 #endif
 
 
+#if UART1_IPR_SWITCH_EN
+#define IPR_WAIT_MS     1000
+
+//0 还没发; 1 等 IPR=目标 的 OK(115200); 2 等 AT 的 OK(目标速率);
+//3 等 IPR=115200 的 OK(目标速率); 4 等 AT 的 OK(115200); 5 结束。
+static u8 ipr_st;
+static u8 ipr_ok;
+static u8 ipr_err;
+
+static void ipr_send(const char *cmd, u32 now, u8 next)
+{
+    ipr_ok = 0;
+    ipr_err = 0;
+    mqtt_send(cmd);
+    mqtt_pub.sent_at = now;
+    ipr_st = next;
+}
+
+static void ipr_local_baud(u32 baud)
+{
+    uart1_set_baud(baud);
+    at_parser_reset();
+    uart1_rx_flush();
+    delay_ms(20);
+}
+
+//返回 1 表示切换还没做完, 调用方先别发别的 AT。
+static u8 ipr_switch_busy(u32 now)
+{
+    char cmd[24];
+
+    if (ipr_st >= 5)
+        return 0;
+    if (mqtt_pub.waiting_ack)
+        return 1;
+
+    if (ipr_st == 0) {
+        printf("[IPR] before: %u, set %u\r\n",
+               (unsigned)UART1_BAUD_DEFAULT, (unsigned)UART1_IPR_TARGET);
+        snprintf(cmd, sizeof(cmd), "AT+IPR=%u\r", (unsigned)UART1_IPR_TARGET);
+        ipr_send(cmd, now, 1);
+        return 1;
+    }
+
+    if (ipr_st == 1) {
+        if (ipr_ok) {
+            ipr_local_baud(UART1_IPR_TARGET);
+            printf("[IPR] local %u, probe AT\r\n", (unsigned)UART1_IPR_TARGET);
+            ipr_send("AT\r", co_tick_get(), 2);
+            return 1;
+        }
+        if (ipr_err || (u32)(now - mqtt_pub.sent_at) >= IPR_WAIT_MS) {
+            printf("[IPR] set failed, stay %u\r\n", (unsigned)UART1_BAUD_DEFAULT);
+            ipr_st = 5;
+            return 0;
+        }
+        return 1;
+    }
+
+    if (ipr_st == 2) {
+        if (ipr_ok) {
+            printf("[IPR] after: up at %u\r\n", (unsigned)UART1_IPR_TARGET);
+            ipr_st = 5;
+            return 0;
+        }
+        if (!ipr_err && (u32)(now - mqtt_pub.sent_at) < IPR_WAIT_MS)
+            return 1;
+        printf("[IPR] probe fail, revert to %u\r\n", (unsigned)UART1_BAUD_DEFAULT);
+        snprintf(cmd, sizeof(cmd), "AT+IPR=%u\r", (unsigned)UART1_BAUD_DEFAULT);
+        ipr_send(cmd, now, 3);
+        return 1;
+    }
+
+    if (ipr_st == 3) {
+        if (!ipr_ok && !ipr_err && (u32)(now - mqtt_pub.sent_at) < IPR_WAIT_MS)
+            return 1;
+        ipr_local_baud(UART1_BAUD_DEFAULT);
+        printf("[IPR] local %u, probe AT\r\n", (unsigned)UART1_BAUD_DEFAULT);
+        ipr_send("AT\r", co_tick_get(), 4);
+        return 1;
+    }
+
+    if (ipr_ok) {
+        printf("[IPR] after: restored %u\r\n", (unsigned)UART1_BAUD_DEFAULT);
+        ipr_st = 5;
+        return 0;
+    }
+    if (!ipr_err && (u32)(now - mqtt_pub.sent_at) < IPR_WAIT_MS)
+        return 1;
+    printf("[IPR] restore failed, module may stay at %u\r\n",
+           (unsigned)UART1_IPR_TARGET);
+    ipr_st = 5;
+    return 0;
+}
+#endif
+
 static void mqtt_pub_step(void)
 {
     u32 now = co_tick_get();
@@ -564,6 +660,11 @@ static void mqtt_pub_step(void)
                     (int)mqtt_pub.seq, MQTT_PUB_ACK_MS);
         mqtt_pub.waiting_ack = false;
     }
+
+#if UART1_IPR_SWITCH_EN
+    if (ipr_switch_busy(now))
+        return;
+#endif
 
 #if SPI_PROTO_MODE
     if (!mqtt_sub_sent && !mqtt_raw.pending && !mqtt_pub.waiting_ack) {
@@ -605,6 +706,19 @@ static void mqtt_pub_step(void)
 
 static void mqtt_line_handle(at_line_type_t type, const char *line)
 {
+#if UART1_IPR_SWITCH_EN
+    if (ipr_st >= 1 && ipr_st <= 4 && line != NULL &&
+        (type == AT_LINE_OK || type == AT_LINE_ERROR ||
+         type == AT_LINE_CME_ERROR || type == AT_LINE_CMS_ERROR ||
+         line_has(line, "+IPR:"))) {
+        printf("[IPR] %s\r\n", line);
+        if (type == AT_LINE_OK)
+            ipr_ok = 1;
+        else if (type == AT_LINE_ERROR || type == AT_LINE_CME_ERROR ||
+                 type == AT_LINE_CMS_ERROR)
+            ipr_err = 1;
+    }
+#endif
     switch (type) {
    
     case AT_LINE_OK:

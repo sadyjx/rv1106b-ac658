@@ -22,6 +22,9 @@
 //初始化。baudrate 传 0 则用 UART1_BAUD_DEFAULT。可以重复调用来改波特率(会清空接收缓冲)。
 void uart1_init(u32 baudrate);
 
+//只改 UART1 波特率并丢掉接收环里的旧字节。不重新映射引脚。
+void uart1_set_baud(u32 baudrate);
+
 //发送
 void uart1_send_byte(u8 dat);                   //发 1 字节, 内部等发送寄存器空
 void uart1_send(const u8 *buf, u16 len);        //发一段数据

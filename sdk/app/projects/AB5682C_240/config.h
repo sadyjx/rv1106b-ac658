@@ -114,6 +114,10 @@
 #define TFT_EN                          0                       //是否使用屏幕。0:不用屏, port_tft_init/reset 不再占用 PA0~PA5/PB7, 把 PA2/PA3/PA4 让给 SPI1(WS2812灯珠)
 #define WS2812_DEMO_EN                  1                       //是否跑 WS2812 灯珠示例。1:开机后死在灯珠演示里(验证接线用), 不会进 func_run
 #define UART1_EN                        1                       //是否跑串口1测试(TX=PB7, RX=PB6)。1:开机后死在 uart1_at_test() 里(周期性发 AT 给 ML307Y, 模块的回话转发到调试串口), 不会进 func_run。和 WS2812_DEMO_EN 同时为 1 时只有 UART1 会跑
+//1: 每次上电在 MQTT 连上后，把模组 AT 口从 115200 切到 UART1_IPR_TARGET。
+//   IPR 不掉电保存，所以每次都做。失败则 658 回到 115200。0: 一直 115200。
+#define UART1_IPR_SWITCH_EN             1
+#define UART1_IPR_TARGET                921600
 #define SPI_DEMO_EN                     0                       //是否跑 SPI1 独立示例(spi_master_test()/spi_slave_test(), 都是死循环, **单点联调用**)。**0 = 不跑: 从机并进 app_loop(), 和上云共用一个主循环**(每轮 spi_slave_drain() + spi_slave_log())。1 = 开机后死在示例里, 而它在 main.c 里排在 UART1_EN 前面, 两个同时为 1 时只有 SPI 会跑(单测 SPI 时建议顺手把 UART1_EN 置 0, 免得看日志时犯迷糊)
 //SPI 点对点: 两块一样的板子, 一块当主机一块当从机。**烧录前只改下面 SPI_DEMO_ROLE 这一行**
 #define SPI_ROLE_MASTER                 0                       //角色: 主机(出时钟、出片选)
