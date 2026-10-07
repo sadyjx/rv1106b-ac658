@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RV1106 → AB5682C → ML307Y 端到端联调</title>
+<style>
+  :root {
+    --ink: #1c1915;
+    --muted: #5c564c;
+    --line: #e4ddd0;
+    --paper: #faf7f2;
+    --card: #fff;
+    --ok: #0f6b4c;
+    --warn: #8a4b08;
+    --bad: #8b2942;
+    --code: #f3efe6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: var(--ink);
+    background: var(--paper);
+    font: 16px/1.6 "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 72px; }
+  h1 { font-size: 28px; line-height: 1.3; margin: 0 0 8px; }
+  h2 { font-size: 20px; margin: 36px 0 12px; }
+  h3 { font-size: 16px; margin: 22px 0 8px; }
+  p { margin: 8px 0; }
+  .lead { color: var(--muted); margin-bottom: 20px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin: 12px 0;
+  }
+  .ok { border-left: 4px solid var(--ok); }
+  .warn { border-left: 4px solid var(--warn); }
+  .bad { border-left: 4px solid var(--bad); }
+  table { width: 100%; border-collapse: collapse; background: var(--card); }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #f3efe6; }
+  code, pre { font-family: "Cascadia Code", "Sarasa Mono SC", Consolas, monospace; }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+  pre {
+    background: #231f1a;
+    color: #f6f1e7;
+    padding: 12px 14px;
+    border-radius: 10px;
+    overflow: auto;
+    line-height: 1.45;
+  }
+  pre .cmt { color: #b7aa96; }
+  .where { color: var(--muted); font-size: 14px; margin-bottom: 4px; }
+  svg { width: 100%; height: auto; background: #fff; border: 1px solid var(--line); border-radius: 12px; }
+  ol.steps { padding-left: 22px; }
+  ol.steps li { margin: 14px 0; }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 999px; background: #efe7d8; }
+</style>
+</head>
+<body>
+<main>
+  <h1>端到端联调：RV1106 → 658 → ML307Y → Broker</h1>
+  <p class="lead">按当前固件和 <code>ac658_spi_probe</code> 的真实能力编写。能测的链路、命令和日志都来自代码与 2026-10-07 的板上记录。密码只写占位符。</p>
+
+  <div class="card ok">
+    <strong>已实现、本次上行已通过。</strong>
+    RV1106 用 SPI 把一句 ASCII 交给 AB5682C，658 用 <code>AT+MQTTPUB</code> 发给 ML307Y，远端订阅端收到了和 probe 打印完全相同的 token。
+  </div>
+  <div class="card bad">
+    <strong>下行代码有，本次未通过。</strong>
+    658 连上后会订阅 <code>watch/ab5682c/down</code>。2026-10-07 连续两次向该主题发布 <code>down-e2e-1</code>，调试口打印完 <code>+MQTTURC: "publish"...</code> 后立刻 <code>GIE-DIS in Flash</code> 并 <code>Halt</code>，随后看门狗复位。<code>--down</code> 在 Halt 窗口里读到全 0，正文没有回到 1106。
+  </div>
+  <div class="card warn">
+    <strong>HTTP 未实现。</strong>
+    ML307Y 手册有 HTTP AT，当前 658 工程没有发出任何 HTTP 命令。不要用 <code>python -m http.server</code> 或 <code>nc</code> 当作这条链路的接收端。
+  </div>
+
+  <h2>目的</h2>
+  <p>确认一条业务数据能走完：1106 组 SPI 帧 → 658 从机收下并应答 → UART1 上的 AT 发给 ML307Y → 蜂窝网进 MQTT broker → 另一台电脑订到同一句正文。SPI 的 <code>0x83</code> 只表示 658 收下了。broker 是否收到，以订阅端打出同一句 token 为准。</p>
+
+  <h2>现在能测什么</h2>
+  <table>
+    <tr><th>能力</th><th>状态</th><th>依据</th></tr>
+    <tr>
+      <td>SPI <code>PING=1</code> / <code>STATUS=2</code> / <code>PUB=3</code> / <code>DOWN=5</code></td>
+      <td>协议已实现</td>
+      <td>64 字节帧，魔数 <code>A5 5A</code>，版本 1。回复在<strong>下一拍</strong>，命令字节或上 <code>0x80</code>。控制帧时钟用 100 kHz。</td>
+    </tr>
+    <tr>
+      <td>MQTT 上行 <code>watch/ab5682c/data</code></td>
+      <td>已实现，本次通过</td>
+      <td>QoS 0。PUB 载荷第一字节为 0 时用这个默认主题。正文须是可打印 ASCII，且不含 <code>"</code> 和 <code>\</code>。</td>
+    </tr>
+    <tr>
+      <td>MQTT 下行 <code>watch/ab5682c/down</code></td>
+      <td>有订阅和 2 槽队列，实测把 MCU 打停</td>
+      <td>每槽最多 54 字节。队列深度 2。主机用 <code>DOWN</code> 取走一槽。见文末实测。</td>
+    </tr>
+    <tr>
+      <td>HTTP</td>
+      <td>未实现 / 后续</td>
+      <td><code>mqtt_client.c</code> 只发 AT、注网、PDP、MQTT 连接、订阅和发布。没有 HTTP 请求函数。</td>
+    </tr>
+    <tr>
+      <td><code>--img</code> 半双工收图</td>
+      <td>另有路径，不进本文</td>
+      <td>图像字节不进 MQTT。不要用收图命令验证这条上云链路。</td>
+    </tr>
+  </table>
+
+  <h3>Broker 与主题</h3>
+  <table>
+    <tr><th>项</th><th>值</th></tr>
+    <tr><td>主机</td><td><code>139.196.196.93</code></td></tr>
+    <tr><td>端口</td><td><code>31193</code></td></tr>
+    <tr><td>用户名</td><td><code>hc08797</code></td></tr>
+    <tr><td>密码</td><td><code>&lt;MQTT_PASSWORD&gt;</code>（固件宏 <code>MQTT_PASSWD</code>，不要写进文档、日志或截图）</td></tr>
+    <tr><td>模组 client id</td><td><code>afasfasd123</code>。远端必须换一个 id，例如 <code>e2e-monitor</code>。用同一个 id 会把模组踢下线。</td></tr>
+    <tr><td>上行主题</td><td><code>watch/ab5682c/data</code></td></tr>
+    <tr><td>下行主题</td><td><code>watch/ab5682c/down</code></td></tr>
+  </table>
+  <p>两条发布至少隔 300 ms。上一条还在待发时，新的 PUB 会回错误码 <code>3</code>（BUSY）。<code>STATUS</code> 的 <code>flags</code> 最低位为 1 表示发布槽正忙。</p>
+
+  <h2>前置条件</h2>
+  <ul>
+    <li>RV1106 已接 SPI：<code>/dev/spidev0.0</code>，mode 0，8 bit。ADB 序列号 <code>7e75af16f36c01db</code>。板上工具是 <code>/tmp/ac658_spi_probe</code>，控制帧加 <code>-s 100000</code>。</li>
+    <li>probe 需带 <code>--e2e</code> 和 <code>--down</code>（本说明对应的源码在 RV1106 仓库 <code>tools/ac658_spi_probe/main.cpp</code>）。更新方法：</li>
+  </ul>
+  <pre>make -C rv1106b/tools/ac658_spi_probe OUT=/tmp/ac658_spi_probe
+adb -s 7e75af16f36c01db push /tmp/ac658_spi_probe /tmp/ac658_spi_probe</pre>
+  <ul>
+    <li>658 调试口在这台电脑上是 <code>/dev/ttyUSB0</code>，1500000 8N1。当前用户若不在 <code>dialout</code> 组，用 <code>sg dialout</code> 打开。</li>
+    <li>658 与 ML307Y 的 UART1：上电先以 115200 等到 <code>AT</code> 回 <code>OK</code>，再 <code>AT+IPR=921600</code>。这是固件自己做的，联调时不要再手发 <code>AT+IPR=</code>。</li>
+    <li>发上行之前，<code>STATUS</code> 应是 <code>link=mqtt-up</code> 且 <code>mqtt=1</code>。注网和 MQTT 连接要几十秒，刚复位时先等这个状态。</li>
+    <li>远端电脑能访问 <code>139.196.196.93:31193</code>。有 <code>mosquitto_sub</code> / <code>mosquitto_pub</code> 即可，不必和 1106 在同一台机器。</li>
+  </ul>
+
+  <h2>时序</h2>
+  <p>实线是上行，本次已走通。虚线是下行，模组能把消息送到 658 的 AT 口，当前固件在收下 URC 时 Halt。</p>
+  <svg viewBox="0 0 1000 620" role="img" aria-label="五条泳道的时序图">
+    <rect width="1000" height="620" fill="#fff"/>
+    <g font-family="Segoe UI, Noto Sans SC, sans-serif" font-size="14">
+      <text x="70" y="28" text-anchor="middle" font-weight="700" fill="#1f4e79">RV1106</text>
+      <text x="250" y="28" text-anchor="middle" font-weight="700" fill="#0f6b4c">AB5682C</text>
+      <text x="450" y="28" text-anchor="middle" font-weight="700" fill="#8a5a00">ML307Y</text>
+      <text x="660" y="28" text-anchor="middle" font-weight="700" fill="#5c3d8f">Broker</text>
+      <text x="870" y="28" text-anchor="middle" font-weight="700" fill="#8b2942">远端监测</text>
+    </g>
+    <g stroke="#d9d0c3" stroke-dasharray="3 4">
+      <line x1="70" y1="44" x2="70" y2="590"/>
+      <line x1="250" y1="44" x2="250" y2="590"/>
+      <line x1="450" y1="44" x2="450" y2="590"/>
+      <line x1="660" y1="44" x2="660" y2="590"/>
+      <line x1="870" y1="44" x2="870" y2="590"/>
+    </g>
+    <g font-family="Segoe UI, Noto Sans SC, sans-serif" font-size="13" fill="#1c1915">
+      <line x1="70" y1="80" x2="250" y2="80" stroke="#1f4e79" stroke-width="1.6" marker-end="url(#arr)"/>
+      <polygon points="250,80 240,75 240,85" fill="#1f4e79"/>
+      <text x="160" y="72" text-anchor="middle">1 SPI PUB 100 kHz</text>
+
+      <line x1="250" y1="130" x2="70" y2="130" stroke="#0f6b4c" stroke-width="1.6"/>
+      <polygon points="70,130 80,125 80,135" fill="#0f6b4c"/>
+      <text x="160" y="122" text-anchor="middle">2 下一拍 0x83 空载荷</text>
+
+      <line x1="250" y1="190" x2="450" y2="190" stroke="#0f6b4c" stroke-width="1.6"/>
+      <polygon points="450,190 440,185 440,195" fill="#0f6b4c"/>
+      <text x="350" y="182" text-anchor="middle">3 UART1 AT+MQTTPUB 921600</text>
+
+      <line x1="450" y1="250" x2="660" y2="250" stroke="#8a5a00" stroke-width="1.6"/>
+      <polygon points="660,250 650,245 650,255" fill="#8a5a00"/>
+      <text x="555" y="242" text-anchor="middle">4 MQTT PUBLISH QoS 0</text>
+
+      <line x1="660" y1="310" x2="870" y2="310" stroke="#5c3d8f" stroke-width="1.6"/>
+      <polygon points="870,310 860,305 860,315" fill="#5c3d8f"/>
+      <text x="765" y="302" text-anchor="middle">5 订阅端看到同一句 token</text>
+
+      <line x1="450" y1="370" x2="250" y2="370" stroke="#8a5a00" stroke-width="1.6"/>
+      <polygon points="250,370 260,365 260,375" fill="#8a5a00"/>
+      <text x="350" y="362" text-anchor="middle">6 +MQTTPUB / OK</text>
+
+      <text x="500" y="430" text-anchor="middle" fill="#8b2942" font-weight="700">下行（当前固件会 Halt，本次未通过）</text>
+      <line x1="870" y1="470" x2="660" y2="470" stroke="#8b2942" stroke-width="1.6" stroke-dasharray="6 4"/>
+      <polygon points="660,470 670,465 670,475" fill="#8b2942"/>
+      <text x="765" y="462" text-anchor="middle">7 发布到 down 主题</text>
+      <line x1="660" y1="520" x2="450" y2="520" stroke="#8b2942" stroke-width="1.6" stroke-dasharray="6 4"/>
+      <polygon points="450,520 460,515 460,525" fill="#8b2942"/>
+      <text x="555" y="512" text-anchor="middle">8 蜂窝网送到模组</text>
+      <line x1="450" y1="570" x2="250" y2="570" stroke="#8b2942" stroke-width="1.6" stroke-dasharray="6 4"/>
+      <polygon points="250,570 260,565 260,575" fill="#8b2942"/>
+      <text x="350" y="562" text-anchor="middle">9 +MQTTURC 后 MCU Halt</text>
+    </g>
+  </svg>
+
+  <h2>分步指令</h2>
+  <p>先开订阅和调试口，再发 SPI。token 用 probe 打出的整句对齐。1106 的 <code>time()</code> 没有对时，本次板子时间停在 2021-01 附近，不要用电脑时钟去对 <code>t=</code>。</p>
+
+  <ol class="steps">
+    <li>
+      <div class="where">远端电脑。先订上，再让 1106 发。</div>
+      <pre>mosquitto_sub -h 139.196.196.93 -p 31193 \
+  -u hc08797 -P '&lt;MQTT_PASSWORD&gt;' \
+  -i e2e-monitor -t 'watch/ab5682c/data' -v</pre>
+      <p>预期：连上后安静等待。发出成功时打出一行：</p>
+      <pre>watch/ab5682c/data e2e seq=1 t=1610066561</pre>
+      <p>正文必须和 1106 上的 <code>e2e token:</code> 一字不差。client id 不要用 <code>afasfasd123</code>。</p>
+    </li>
+    <li>
+      <div class="where">接调试口的电脑。</div>
+      <pre>sg dialout -c 'stty -F /dev/ttyUSB0 1500000 raw -echo; cat /dev/ttyUSB0'</pre>
+      <p>保持这个窗口开着。下面每一步对应的行都出现在这里。</p>
+    </li>
+    <li>
+      <div class="where">1106，经 ADB。先看链路是否已在 <code>mqtt-up</code>。</div>
+      <pre>adb -s 7e75af16f36c01db shell \
+  '/tmp/ac658_spi_probe -s 100000 --status -n 2 -w 50'</pre>
+      <p>第一拍的 <code>rx</code> 是上一帧留下的回复，出现 <code>reply: no previous request yet</code> 是正常的。看第二拍：</p>
+      <pre>reply: match seq=1 cmd=0x82 len=16
+status: link=mqtt-up mqtt=1 csq=27/99 ok=355 size_err=2 crc=0 hdr=0 drop=2 down=0 flags=0x00</pre>
+      <p><code>link=mqtt-up</code> 且 <code>mqtt=1</code> 才能做下一步。<code>csq</code> 的第二个数 99 是模组报的“误码率未知”。调试口同时有：</p>
+      <pre>[SPI] cmd=82 seq=1 len=16 err=0 ok=... short=... crc=... fmt=... drop=... down=0</pre>
+      <p>这里的 <code>cmd</code> 是回复命令（请求命令或上 <code>0x80</code>），所以 STATUS 显示 <code>82</code>，PUB 接受显示 <code>83</code>。</p>
+    </li>
+    <li>
+      <div class="where">1106。发一条带序号和时间戳的上行。<code>-n 1</code> 是一条消息；工具自己会再发一拍 PING 把 <code>0x83</code> 时钟出来。两条 <code>--e2e</code> 之间至少隔 350 ms。</div>
+      <pre>adb -s 7e75af16f36c01db shell \
+  '/tmp/ac658_spi_probe -s 100000 --e2e -n 1 -w 50; echo exit:$?'</pre>
+      <p>预期（时间戳以板子当时的 <code>time()</code> 为准）：</p>
+      <pre>e2e token: e2e seq=1 t=1610066561
+reply: match seq=1 cmd=0x83 len=0
+e2e spi: PASS token=e2e seq=1 t=1610066561
+e2e summary pass=1 fail=0 topic=watch/ab5682c/data
+exit:0</pre>
+      <p>调试口这一步的真实顺序是（原始发布不打印整行 <code>[TX] AT+MQTTPUB</code>，打印的是下面这几行）：</p>
+      <pre>[SPI] cmd=83 seq=1 len=0 err=0 ok=363 short=2 crc=0 fmt=0 drop=2 down=0
+[MQTT] PUB raw topic=watch/ab5682c/data len=22
+[LINE] MQTT "+MQTTPUB: 0,6607,44"
+[LINE] OK "OK"
+[MQTT] PUB n=0 acked, mid=6607</pre>
+      <p><code>len=22</code> 是 <code>e2e seq=1 t=1610066561</code> 的字节数。<code>n=0</code> 是固件内部计数，SPI 原始发布路径不递增它，不要拿它和 <code>seq=1</code> 对。对的是 payload 正文和这里的 <code>mid</code>。<code>+MQTTPUB</code> 第三个数字本次三次都是 <code>44</code>，同时 broker 收到了正文；固件不解析这个数字，不要单独把它当成失败。</p>
+      <p>远端订阅窗口应出现与 <code>e2e token</code> 相同的一行。三处一致才算上行通过：probe 的 token、调试口的 <code>len</code> 与 <code>acked</code>、订阅端正文。</p>
+    </li>
+    <li>
+      <div class="where">可选：不用自动时间戳时，仍可用 <code>--pub</code>。第二拍负责把应答时钟出来，所以 <code>-n</code> 至少是 2。</div>
+      <pre>adb -s 7e75af16f36c01db shell \
+  '/tmp/ac658_spi_probe -s 100000 --pub "e2e manual 1" -n 2 -w 400'</pre>
+      <p>第二拍预期 <code>reply: match seq=1 cmd=0x83 len=0</code>。远端应看到正文 <code>e2e manual 1</code>。文本里不要放 <code>"</code> 和 <code>\</code>。</p>
+    </li>
+  </ol>
+
+  <h3>下行（先看警告）</h3>
+  <div class="card bad">
+    2026-10-07 同一条消息连续两次都让 658 在打印 URC 后 Halt，然后看门狗复位。复位后 SPI 会恢复，MQTT 要重新走到 <code>mqtt-up</code>，刚才的下行正文不会留下来。在这个 Halt 修好之前，不要把下面两步当成通过项，也不要在正在做别的测试时发下行主题。
+  </div>
+  <ol class="steps">
+    <li>
+      <div class="where">远端电脑。等 <code>STATUS</code> 已经是 <code>mqtt-up</code> 再发。正文不超过 54 字节，可打印 ASCII。</div>
+      <pre>mosquitto_pub -h 139.196.196.93 -p 31193 \
+  -u hc08797 -P '&lt;MQTT_PASSWORD&gt;' \
+  -i e2e-pub -t 'watch/ab5682c/down' -m 'down-e2e-1'</pre>
+    </li>
+    <li>
+      <div class="where">调试口若走完当前固件，会停在下面这一段，而不是打出“已入队”。</div>
+      <pre>[RX 64] ... +MQTTURC: "publish",0,0,"watch/ab5682c/down",10,10,down-e2e-1
+[LINE] MQTTURC "+MQTTURC: "publish",0,0,"watch/ab5682c/down",10,10,down-e2e-1"
+ERROR ======&gt; GIE-DIS in Flash: 1 24200 10014c00
+ERRNO: 1
+&lt;&lt;&lt; Halt &gt;&gt;&gt;: 8001</pre>
+      <p>随后串口会出现 <code>WDT reset</code> 和重新启动。Halt 期间 1106 执行：</p>
+      <pre>adb -s 7e75af16f36c01db shell \
+  '/tmp/ac658_spi_probe -s 100000 --down -n 1 -w 50; echo exit:$?'</pre>
+      <p>本次实际输出是 <code>reply: discarded (bad magic)</code>、<code>down: FAIL</code>、<code>exit:2</code>，MISO 为全 0。修好之后的预期才是 <code>reply: match seq=1 cmd=0x85</code> 以及 <code>down text: down-e2e-1</code>。队列空时则是 <code>cmd=0x85 len=0</code> 和 <code>down: empty</code>，那只说明槽里没有数据。</p>
+    </li>
+  </ol>
+
+  <h2>判定</h2>
+  <table>
+    <tr><th>项目</th><th>通过</th></tr>
+    <tr>
+      <td>上行</td>
+      <td><code>e2e spi: PASS</code>，调试口有 <code>[MQTT] PUB raw topic=watch/ab5682c/data</code> 和 <code>[MQTT] PUB n=0 acked, mid=...</code>，远端订阅打出同一句 <code>e2e seq=... t=...</code>。</td>
+    </tr>
+    <tr>
+      <td>下行</td>
+      <td>本次未通过。通过标准留到 Halt 消失之后：调试口留下 URC 且不 Halt，<code>--down</code> 打出 <code>down text:</code> 与发布正文一致。</td>
+    </tr>
+    <tr>
+      <td>HTTP</td>
+      <td>没有可执行的通过标准。固件未实现。</td>
+    </tr>
+  </table>
+
+  <h2>常见失败</h2>
+  <table>
+    <tr><th>现象</th><th>往哪看</th></tr>
+    <tr>
+      <td><code>status: link=boot</code> / <code>wait-sim</code> / <code>wait-reg</code> / <code>wait-pdp</code> / <code>mqtt-connecting</code>，<code>mqtt=0</code></td>
+      <td>调试口停在哪一步：<code>[MQTT] -&gt; SIM</code>、<code>REG</code>、<code>PDP</code>、<code>MQTT_CONN</code>。天线、SIM、注网未完成时不要发 PUB。失败停机时会有 <code>[MQTT] FAIL at ...</code>。</td>
+    </tr>
+    <tr>
+      <td>SPI <code>reply: error ... BUSY</code> 或错误码 3</td>
+      <td>上一条发布还占着槽。等 350 ms 再发。<code>flags</code> 最低位为 1 是同一件事。</td>
+    </tr>
+    <tr>
+      <td><code>reply: error ... PARAM</code> 或错误码 6</td>
+      <td>正文含 <code>"</code>、<code>\</code> 或非 ASCII。probe 在发出前也会拒绝这种 <code>--pub</code> / <code>--e2e</code> 文本。</td>
+    </tr>
+    <tr>
+      <td><code>0x83</code> 已 PASS，订阅端没有这一句</td>
+      <td>658 已经收下。接着看调试口有没有 <code>PUB raw</code> 和 <code>+MQTTPUB</code>。没有 <code>PUB raw</code> 说明 AT 还没发出。有 <code>acked</code> 仍没有订阅行时，核对主题、账号、client id，以及订阅是不是开在发布之前。</td>
+    </tr>
+    <tr>
+      <td>调试口只有 <code>[TX n] "AT+CSQ\r"</code></td>
+      <td>空闲时大约每 10 秒查一次信号。这不是业务数据。没有新的 PUB 就不会有 <code>PUB raw</code>。</td>
+    </tr>
+    <tr>
+      <td>MISO 全 0，<code>bad magic</code></td>
+      <td>从机没在应答。本次下行 URC 之后就是这样，紧跟着调试口 <code>Halt</code>，再过几秒 <code>WDT reset</code>。等启动完成，用 <code>--ping -n 2</code> 看到 <code>cmd=0x81</code> 后再测。</td>
+    </tr>
+    <tr>
+      <td>第一拍 <code>no previous request yet</code></td>
+      <td>回复本来就在下一拍。用第二拍，或用 <code>--e2e</code> / <code>--down</code>（它们自己会多发一拍）。</td>
+    </tr>
+  </table>
+
+  <h2>2026-10-07 实测</h2>
+  <p>板子 ADB <code>7e75af16f36c01db</code>，<code>/tmp/ac658_spi_probe -s 100000</code>，调试口 <code>/dev/ttyUSB0</code> 1500000。没有改板子配置，没有烧录。密码没有进入命令回显。</p>
+  <div class="card ok">
+    <p><strong>上行通过。</strong> 当时 <code>STATUS</code> 为 <code>link=mqtt-up mqtt=1 csq=27/99</code>。</p>
+    <p>probe：<code>e2e token: e2e seq=1 t=1610066561</code>，下一拍 <code>cmd=0x83 len=0</code>，<code>e2e spi: PASS</code>，退出码 0。</p>
+    <p>调试口：<code>[MQTT] PUB raw topic=watch/ab5682c/data len=22</code>，<code>+MQTTPUB: 0,6607,44</code>，<code>OK</code>，<code>[MQTT] PUB n=0 acked, mid=6607</code>。</p>
+    <p>另一台 MQTT 客户端（client id 用了 <code>e2e-monitor-&lt;pid&gt;</code>，不是模组那个 id）订 <code>watch/ab5682c/data</code>，收到一行：<code>watch/ab5682c/data e2e seq=1 t=1610066561</code>。</p>
+  </div>
+  <div class="card bad">
+    <p><strong>下行未通过，且能复现。</strong> 两次在 <code>mqtt-up</code> 之后向 <code>watch/ab5682c/down</code> 发布 <code>down-e2e-1</code>。调试口都先打出</p>
+    <pre>+MQTTURC: "publish",0,0,"watch/ab5682c/down",10,10,down-e2e-1</pre>
+    <p>然后同样的 <code>ERROR ======&gt; GIE-DIS in Flash: 1 24200 10014c00</code>、<code>ERRNO: 1</code>、<code>&lt;&lt;&lt; Halt &gt;&gt;&gt;: 8001</code>。紧接着的 <code>--down</code> 得到全 0 和退出码 2。看门狗复位后 <code>--ping</code> 恢复为 <code>0x81</code>，<code>STATUS</code> 计数从 0 重新累加，并再次走到 <code>mqtt-up</code>。第二次复位前的 <code>down</code> 仍是 0，说明正文没有留在队列里交给 1106。</p>
+  </div>
+  <p>HTTP 没有命令可跑，本次未测。</p>
+</main>
+</body>
+</html>
