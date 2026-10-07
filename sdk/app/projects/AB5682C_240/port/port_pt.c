@@ -131,10 +131,15 @@ void pt_dma_on_cs(u8 cs_high)
         dma_abort = 1;
 }
 
+/* proto_arm_int 在关中断时调用。sync_rx_end / spi_flow_rx_unsent 在 Flash，不能再调。 */
+AT_SPI
 u8 pt_want_int(void)
 {
-    sync_rx_end();
-    return spi_flow_rx_unsent(&flow) ? 1 : 0;
+    u16 end;
+
+    end = (u16)(flow.rx_base + (u16)(rx_w - rx_r));
+    flow.rx_end = end;
+    return (u16)(end - flow.rx_next) ? 1 : 0;
 }
 
 static void reply(u8 cmd, u16 seq, const u8 *data, u16 len)
@@ -566,7 +571,14 @@ static void flush_rings(u8 bits)
     if ((bits & SPI_FLUSH_ZERO) == SPI_FLUSH_ZERO) {
         rx_r = rx_w = 0;
         tx_w = tx_commit = tx_uart = 0;
-        spi_flow_init(&flow);
+        /* spi_flow_init 在 Flash，关中断时不能调用。 */
+        flow.tx_expect = 0;
+        flow.rx_base = 0;
+        flow.rx_next = 0;
+        flow.rx_end = 0;
+        flow.e1 = 0;
+        flow.e2 = 0;
+        flow.hist = 0;
     }
     GLOBAL_INT_RESTORE();
 }

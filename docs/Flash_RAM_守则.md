@@ -19,6 +19,8 @@ cache line 按 128 字节对齐理解：函数入口把当前这一行填进缓�
 
 2. **下行入队**（2026-10-07）。`spi_slave_down_push` 在 Flash `.text`（当时入口 `0x10014b8c`）。它执行 `GLOBAL_INT_DISABLE()`（`0x10014b9a` 写 `PICCONCLR`）之后还在 Flash 里跑，`memcpy` 本身在 ROM `0x84044`，返回后下一条 Flash 行是 `0x10014c00`（`down_w &= 1`）。连续两次向 `watch/ab5682c/down` 发布都得到 `GIE-DIS in Flash: 1 24200 10014c00`。`[LINE] MQTTURC` 已经打完，说明死在行回调里的入队，不是死在 `printf`。
 
+3. **开机装空帧**（2026-10-07，v2 `e6f7ad1`）。`crit_tx_install` 在 `.com_text.spi` 里关中断，再调同在 SRAM 的 `proto_arm_int`。`tx_cmd == 0` 时 `proto_arm_int` 调用 Flash 上的 `pt_want_int`（`port_pt.c`，入口 `0x100136ea`）。串口在打出 `spi` / `uart1` 之后是 `GIE-DIS in Flash: 1 24228 100136e8`。`0x100136e8` 不是指令起点，它落在前一个函数 `xfer_flags` 的返回指令 `jalr x0,414(tp)`（`0x100136e6`）后半；取指地址按 4 字节对齐，覆盖了 `pt_want_int` 的第一条。`0x24228` 在 `mem_heap`（`0x21ec4`，10368 字节）里面，和上次的 `0x24200` 一样是寄存器现场，不是代码。当时的检查只扫 Flash 函数里的 `PICCONCLR`，以及 ISR 的 `R_RISCV_CALL`，没有顺着「SRAM 里已经关中断」再往下看被调函数。
+
 ## 规则
 
 1. **中断入口，以及它直接或间接调用的每个函数，必须在 SRAM 或 ROM。** 入口包括 `.com_text.isr` 里的函数，以及 `sys_irq_init` / `extab_user_isr_set` / `bsp_uart_init` 注册的回调。UART1 的接收回调要放在 `.com_text.uart`（`bsp_uart.h` 写了这条）。
@@ -42,10 +44,11 @@ python3 tools/check_flash_ram.py \
   --src sdk/app/projects/AB5682C_240
 ```
 
-脚本做两件事：
+脚本做三件事：
 
 - 从 `.com_text.isr` 以及上述三个注册点出发，顺着 `.o` 里的 `R_RISCV_CALL` 往下走。调用目标地址 `>= 0x10000000` 且调用链从 `projects/AB5682C_240/` 出发，就失败。
 - 在 Flash 上的函数机器码里找对 `0x530` 的 `sw`（即 `PICCONCLR`）。函数属于 `port/` 或 `main.o` 就失败。`functions/`（含关机流程）和 SDK 库只打印 `WARN`，不让 `make` 失败。
+- 在全部函数（含 SRAM）里，从写 `PICCONCLR` 走到恢复 `PICCON` 之前的调用，再跟着这些被调函数往下走（它们进来时中断仍是关的，直到它们自己恢复）。恢复既认 `sw rs, 0x540(x0)`，也认先把 `0x540` 放进寄存器再 `sw rs, 0(该寄存器)`（`crit_tx_install` 就是把地址放在 `s2`）。调用目标 `>= 0x10000000` 且关中断的函数属于 `port/` 或 `main.o` 就失败。ROM（`memcpy`、`__riscv_save_*`）和 SRAM 放行。SDK 里同样的调用只 `WARN`。
 
 手查一个地址：在 `Output/bin/map.txt` 里搜这个 PC。落在 `.text` / `.bcom_text` 就是 Flash，落在 `.com_text` 就是 SRAM。
 
