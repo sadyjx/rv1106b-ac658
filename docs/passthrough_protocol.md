@@ -102,12 +102,14 @@
 
 | 信号 | 1106 侧 | 658 侧 | 说明 |
 | --- | --- | --- | --- |
-| SCK | GPIO2_B0（Linux 72） | PF3 | SPI0_M0，mode 1 |
+| SCK | GPIO2_B0（Linux 72） | PF3 | SPI0_M0，mode 0（CPOL=0，CPHA=0） |
 | MOSI | GPIO2_B1（73） | PF2 | |
 | CS | GPIO2_B2（74），CS0 | PE3 | 658 用 GPIO 中断看 CS 边沿 |
 | MISO | GPIO2_B3（75） | PF1 | |
 | PHY_INT | 未知（CON8 脚 5） | PB5，推挽，高有效 | 本版不依赖，见 §9 |
 | PHY_RST | 未知（CON8 脚 6） | PA4，输入，低有效 | 拉低触发 658 看门狗软复位（复位 658 本身，不是模组） |
+
+SPI 时钟模式是 **mode 0**。1106 主机和 probe 都用 mode 0，控制帧已在板上 20/20 跑通。固件宏 `SPI_PROTO_MODE` 是另一回事：`0` 是演示回显，`1` 是正式协议，和 CPOL/CPHA 无关。
 
 ---
 
@@ -358,7 +360,7 @@ GO 是"盲发"的：1106 发 GO 的这一次事务里，才从 MISO 读到 ARM �
 
 ### 6.3 原始突发和结果
 
-- GO 之后等 `T_go`（建议 2 ms，待测，现在 probe 是 50 ms），1106 拉低 CS，以 1 MHz 一口气打出 `blen` 个原始字节，再拉高 CS。不能多给时钟，也不能夹帧头。这一段 MISO 上的内容作废。
+- GO 之后等 `T_go`，1106 拉低 CS，以 1 MHz 一口气打出 `blen` 个原始字节，再拉高 CS。不能多给时钟，也不能夹帧头。这一段 MISO 上的内容作废。`T_go` 和后面的 `T_fin` 目标都是 2 ms。probe 的 `--gap` 默认 50 ms；短块 BLK 通过之后，再按 10 ms、5 ms、2 ms 逐档测。
 - 658 在 DMA 完成（`SPIPND`）、CS 提前抬高、或 500 ms 超时后，**先在主循环里算完 CRC、决定提交还是丢弃，再切回逐字节模式**：
   - CRC 对：整块提交进上行流，`tx_expect += blen`，交给 UART 发出去。结果帧 `0x91`：`phase=3`、`status=0`、id、blen、`tx_ack`（前 7 字节，布局同 §6.1 的前 7 字节）。
   - CRC 错：这块丢弃，`tx_expect` 不变。结果帧 `0x91`：`phase=3`、`status=2`。
@@ -436,7 +438,7 @@ REQ 回复（`0x92`）载荷 11 字节：
 
 ### 7.3 原始突发、校验和确认
 
-- 1106 只有在 REQ 应答 `status=0` 时才做原始突发：等 `T_go`，拉低 CS，打出正好 `blen` 个时钟（MOSI 发 `0xFF`，658 不看），从 MISO 读这一块，拉高 CS。
+- 1106 只有在 REQ 应答 `status=0` 时才做原始突发：等 `T_go`，拉低 CS，打出正好 `blen` 个时钟（MOSI 发 `0xFF`，658 不看），从 MISO 读这一块，拉高 CS。`T_go` / `T_fin` 与 §6.3 相同：目标 2 ms，probe `--gap` 默认 50 ms，短块通过后按 10/5/2 ms 逐档测。
 - 658 DMA 完成、CS 提前抬高或 500 ms 超时后，切回逐字节模式，`rx_next` 推进到块尾（超时则不推进），并装好结果帧：成功 `0x92`、`phase=3`、`status=0`、id、`rx_off`、blen（前 7 字节，布局同 §7.1）；超时 / 中止 `0xFF BLK`。**这里的"成功"只表示 658 把时钟对应的字节发出去了**，数据对不对由 1106 用 CRC 判断。
 - 1106 算 CRC：
   - 对：`rx_expect = rx_off + blen`，下一帧（下一块的 REQ 或 XFER）的 `rx_ack` 填它，658 这时才释放这块。
@@ -609,7 +611,7 @@ sequenceDiagram
    - 上行：发送队列、`tx_sent` / `tx_ack` 管理、按 `tx_ack` 重发；超过阈值走 BLK_UP。
    - 下行：`rx_expect` / `rx_ack` 管理、去重、丢弃有缺口的段；`rx_avail` 超过阈值走 BLK_DN，CRC 不对重读。
    - 轮询节奏（§9.1），以后换成等 PHY_INT。
-   - 启动时发 CTRL FLUSH（偏移归零），等 `MODEM_READY`。
+   - 启动时发 CTRL FLUSH（偏移归零），然后轮询 flags，直到 `MODEM_READY=1`。建议上限 10 s（658 上电握手大约 4 s，再加上切波特率）。这期间 AT 只排队，不下发。
    - 对上提供类似串口的接口：`write()`、`read()`、可 `poll` 的文件描述符。建议直接做成一个伪终端（pty），这样 `microcom` 之类的工具可以直接连上去手敲 AT，调试方便。
 2. **AT 驱动**：在字节流上发 AT 命令、按行收应答、区分 URC 和命令应答、超时处理。
 3. **MQTT / HTTP**：用 ML307Y 自带的 MQTT、HTTP AT 命令实现（broker 地址、账号、密码都放在 1106 的配置里，不再写进 658 固件）。
@@ -684,8 +686,8 @@ sequenceDiagram
 | 控制帧时钟 | 100 kHz | 逐字节中断 |
 | 原始突发时钟 | 1 MHz | 已实测 DMA 接收 20/20 |
 | 帧间隔 | ≥ 1 ms | 沿用 v1 |
-| `T_go`（GO → 原始突发） | 2 ms，待测 | 现在 probe 用 50 ms |
-| `T_fin`（原始突发 → 下一帧） | 2 ms，待测 | 要够 658 算完 2047 字节 CRC 并切回逐字节 |
+| `T_go`（GO → 原始突发） | 目标 2 ms，待测 | probe `--gap` 默认 50 ms。短块 BLK 通过后按 10/5/2 ms 逐档测 |
+| `T_fin`（原始突发 → 下一帧） | 目标 2 ms，待测 | 要够 658 算完 2047 字节 CRC 并切回逐字节。`--gap` 同样盖住这一段，逐档测试同上 |
 | DMA 超时 | 500 ms | 沿用 IMG |
 | 忙时轮询间隔 | 1 ms | |
 | 空闲轮询间隔 | 10～20 ms | |
@@ -706,6 +708,6 @@ sequenceDiagram
 - `CTRL MODEM_RESET` 固定回 `NOT_SUPPORTED`。原理图上模组 RESET_N 不在 CON8，658 没有确认接到这根脚。
 - BLK_DN 垫字节由编译开关 `PT_BLK_DN_PAD` 控制，默认 0。改成 1 后突发长度是 `blen+1`，第一个字节是 `0xA5`，主机用 probe 的 `--dn-pad` 丢掉它。
 - XFER 回复在主循环里组，不在 CS 中断里组。中断只收字节和 DMA 完成标志。
-- probe 的 `--gap`（GO 到原始突发）默认 **50 ms**。协议建议 2 ms，板上还没验证 2 ms。
+- probe 的 `--gap`（`T_go` / `T_fin`）默认 **50 ms**。2 ms 是目标值。短块 BLK 通过后按 10 ms、5 ms、2 ms 逐档测，不要一步改到 2 ms。
 - `STATUS` 的 `fw_build` 填编译时的 git 短哈希（8 位十六进制），不是任意四字节。
 - 开机握手仍只认 `OK`，完成后不再解析 AT。AT 行解析器源文件还在工程里，但接收中断不再把字节喂给它。
