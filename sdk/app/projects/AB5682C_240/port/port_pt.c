@@ -682,6 +682,18 @@ static void on_ctrl(const spi_frame_t *in)
     b[0] = sub;
     b[1] = 0;
     if (sub == SPI_CTRL_RESET) {
+        err_code(in->seq, SPI_ERR_NOT_SUPPORTED);
+        return;
+    }
+    if (sub == SPI_CTRL_MCU_RESET) {
+        if (in->len < 3) {
+            err_code(in->seq, SPI_ERR_BAD_LEN);
+            return;
+        }
+        if (in->data[1] != 0xA5 || in->data[2] != 0x5A) {
+            err_code(in->seq, SPI_ERR_PARAM);
+            return;
+        }
         reply(SPI_CMD_CTRL, in->seq, b, 2);
         reset_req = 1;
         return;
