@@ -533,7 +533,6 @@ static void proto_finish_buf(const u8 *frm, u16 n)
         else
             crit_drop();
         proto_mark(0, 0, n, (n < SPI_FRAME_SIZE) ? 1 : 4);
-        pt_dma_note_bad();
         if (tx_pos < SPI_FRAME_SIZE) {
             crit_rearm_tx();
         } else {
@@ -751,45 +750,11 @@ u16 spi_slave_frame_take(const u8 **buf, u32 *seq)
 
 void spi_slave_log(void)
 {
-    static u8 have;
-    static u8 last_cmd;
-    static u8 last_err;
-    static u16 last_seq;
-    static u16 last_len;
-    static u16 skip;
-    static u32 last_ms;
-    u8 cmd;
-    u8 err;
-    u16 seq;
-    u16 len;
-    u32 now;
-
     if (!log_pend)
         return;
-    cmd = log_cmd;
-    seq = log_seq;
-    len = log_len;
-    err = log_err;
     log_pend = 0;
-    now = co_tick_get();
-    if (have && cmd == last_cmd && seq == last_seq && len == last_len && err == last_err &&
-        (u32)(now - last_ms) < 1000) {
-        if (skip != 0xFFFF)
-            skip++;
-        return;
-    }
-    if (skip) {
-        APP_LOG("[SPI] suppressed %u\r\n", (unsigned)skip);
-        skip = 0;
-    }
-    last_cmd = cmd;
-    last_err = err;
-    last_seq = seq;
-    last_len = len;
-    have = 1;
-    last_ms = now;
     APP_LOG("[SPI] cmd=%02x seq=%u len=%u err=%u ok=%u short=%u crc=%u fmt=%u drop=%u down=%u\r\n",
-            (unsigned)cmd, (unsigned)seq, (unsigned)len, (unsigned)err,
+            (unsigned)log_cmd, (unsigned)log_seq, (unsigned)log_len, (unsigned)log_err,
             (unsigned)st_ok, (unsigned)st_short, (unsigned)st_crc, (unsigned)st_fmt,
             (unsigned)st_drop, 0);
 }

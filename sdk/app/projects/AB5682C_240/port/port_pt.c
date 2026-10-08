@@ -6,8 +6,6 @@
 #define PT_MASK         (PT_CAP - 1)
 #define PT_BOOT_MS      4000
 #define PT_DMA_MS       500
-#define PT_CS_LOW_MS    100
-#define PT_BAD_MAX      8
 #define PT_HINT_DEF     256
 
 #define AT_SPI __attribute__((section(".com_text.spi"), noinline))
@@ -51,11 +49,6 @@ static u8  hs_step;
 static u32 hs_at;
 static u8  baud_pending;
 static u32 baud_target;
-static u8  cs_hold;
-static u8  cs_fired;
-static u32 cs_t0;
-static u8  bad_n;
-static u8  reset_req;
 
 #if PT_BLK_DN_PAD
 static u8 dn_pad_mem[PT_CAP];
@@ -306,87 +299,15 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
     GLOBAL_INT_RESTORE();
 }
 
-/* 调用方已经关中断。清完成/中止标志，SPI 回到逐字节。 */
 AT_SPI
-static void dma_hw_byte(void)
+static void dma_stop_byte(void)
 {
+    GLOBAL_INT_DISABLE();
     dma_on = 0;
     SPI1CON &= ~BIT(7);
     SPI1CPND = BIT(16);
     SPI1CON = BIT(4) | BIT(1) | BIT(0);
     SPI1CON |= BIT(7);
-    dma_done = 0;
-    dma_abort = 0;
-}
-
-AT_SPI
-static void dma_stop_byte(void)
-{
-    GLOBAL_INT_DISABLE();
-    dma_hw_byte();
-    GLOBAL_INT_RESTORE();
-}
-
-AT_SPI
-static void dma_mark_abort(void)
-{
-    GLOBAL_INT_DISABLE();
-    if (dma_on && !dma_done)
-        dma_abort = 1;
-    GLOBAL_INT_RESTORE();
-}
-
-/* 1：本轮独占收尾，标志已清。2：DMA 还在跑。0：空闲。 */
-AT_SPI
-static u8 dma_take(u8 *done, u8 *ab)
-{
-    u8 on;
-
-    GLOBAL_INT_DISABLE();
-    if (!dma_done && !dma_abort) {
-        on = dma_on;
-        GLOBAL_INT_RESTORE();
-        return on ? 2 : 0;
-    }
-    *done = dma_done;
-    *ab = dma_abort;
-    dma_hw_byte();
-    GLOBAL_INT_RESTORE();
-    return 1;
-}
-
-/* 不看 SPI 完成位。DMA 中只置中止，空闲则直接重装逐字节。 */
-AT_SPI
-static void dma_force(void)
-{
-    u8 stop;
-
-    GLOBAL_INT_DISABLE();
-    stop = 0;
-    if (dma_on && !dma_done)
-        dma_abort = 1;
-    else if (!dma_on)
-        stop = 1;
-    GLOBAL_INT_RESTORE();
-    if (stop)
-        dma_stop_byte();
-}
-
-AT_SPI
-void pt_dma_note_bad(void)
-{
-    GLOBAL_INT_DISABLE();
-    if (bad_n < 255)
-        bad_n++;
-    if (bad_n < PT_BAD_MAX) {
-        GLOBAL_INT_RESTORE();
-        return;
-    }
-    bad_n = 0;
-    if (dma_on && !dma_done)
-        dma_abort = 1;
-    else if (!dma_on)
-        dma_hw_byte();
     GLOBAL_INT_RESTORE();
 }
 
@@ -405,26 +326,18 @@ static void result_up(u8 status)
 
 static void finish_dma(void)
 {
-    u8 done;
-    u8 ab;
-    u8 rc;
     u8 status;
     u16 got;
 
-    done = 0;
-    ab = 0;
-    rc = dma_take(&done, &ab);
-    if (rc == 0)
+    if (!dma_on && !dma_done && !dma_abort)
         return;
-    if (rc == 2) {
+    if (!dma_done && !dma_abort) {
         if ((u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
             return;
-        dma_mark_abort();
-        rc = dma_take(&done, &ab);
-        if (rc != 1)
-            return;
+        dma_abort = 1;
     }
-    if (ab && !done) {
+    if (dma_abort && !dma_done) {
+        dma_stop_byte();
         c_blk_fail++;
         err_code(dma_seq, SPI_ERR_BLK);
         armed = 0;
@@ -442,10 +355,12 @@ static void finish_dma(void)
             status = SPI_BLK_ST_CRC;
             c_blk_fail++;
         }
+        dma_stop_byte();
         result_up(status);
         armed = 0;
         return;
     }
+    dma_stop_byte();
     spi_flow_rx_emit(&flow, dma_len, 1);
     {
         u8 b[7];
@@ -685,19 +600,6 @@ static void on_ctrl(const spi_frame_t *in)
         err_code(in->seq, SPI_ERR_NOT_SUPPORTED);
         return;
     }
-    if (sub == SPI_CTRL_MCU_RESET) {
-        if (in->len < 3) {
-            err_code(in->seq, SPI_ERR_BAD_LEN);
-            return;
-        }
-        if (in->data[1] != 0xA5 || in->data[2] != 0x5A) {
-            err_code(in->seq, SPI_ERR_PARAM);
-            return;
-        }
-        reply(SPI_CMD_CTRL, in->seq, b, 2);
-        reset_req = 1;
-        return;
-    }
     if (sub == SPI_CTRL_BAUD) {
         if (in->len < 5) {
             err_code(in->seq, SPI_ERR_BAD_LEN);
@@ -922,33 +824,6 @@ void pt_init(void)
     uart_baud = 115200;
     boot_at = co_tick_get();
     prev_st = SPI_BLK_ST_NONE;
-    cs_hold = 0;
-    cs_fired = 0;
-    bad_n = 0;
-    reset_req = 0;
-}
-
-static void watch_cs(void)
-{
-    u32 now;
-
-    if (SPI_CS_IS_HIGH()) {
-        cs_hold = 0;
-        cs_fired = 0;
-        return;
-    }
-    now = co_tick_get();
-    if (!cs_hold) {
-        cs_hold = 1;
-        cs_t0 = now;
-        return;
-    }
-    if (cs_fired)
-        return;
-    if ((u32)(now - cs_t0) < PT_CS_LOW_MS)
-        return;
-    cs_fired = 1;
-    dma_force();
 }
 
 static void baud_start(void)
@@ -964,7 +839,6 @@ static void baud_start(void)
 
 void pt_poll(void)
 {
-    watch_cs();
     finish_dma();
     if (baud_pending && hs_step < 10)
         baud_start();
@@ -975,19 +849,15 @@ void pt_poll(void)
     uart_tx();
     if (pt_want_int())
         PHY_INT_HIGH();
-    if (reset_req)
-        WDT_RST();
 }
 
 void pt_note_decode(int dec)
 {
     if (dec == 0) {
-        bad_n = 0;
         if (c_ok != 0xFFFF)
             c_ok++;
         return;
     }
-    pt_dma_note_bad();
     if (dec == SPI_DEC_CRC) {
         if (c_crc != 0xFFFF)
             c_crc++;
