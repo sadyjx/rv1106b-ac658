@@ -62,7 +62,7 @@ v2 透传之后，658 不再跑这台状态机，也不再解析 AT。下面除�
 ### 1.4 PDP：激活拨号
 
 - 指令：`AT+MIPCALL=1,1\r`。两个 `1` 都是字面量，代码没有再配 APN。来源：`mqtt_steps[MS_PDP]`。
-- 前置：注网成功。正式状态机**不**发 `AT+CGDCONT`。`port_uart1.h` 只在手工测试的注释里说：若看不到带 IP 的 `+MIPCALL`，多半要先 `AT+CGDCONT=1,"IP","<运营商APN>"`。那条指令没有编进 `mqtt_steps[]`。
+- 前置：注网成功。v1 不发 `AT+CGDCONT` 就能连上，这条指令没有编进 `mqtt_steps[]`。`port_uart1.h` 只在手工测试的注释里说：若看不到带 IP 的 `+MIPCALL`，多半要先 `AT+CGDCONT=1,"IP","<运营商APN>"`。1106 建议只在配置了 APN 时才发 `AT+CGDCONT`，没有 APN 就和 v1 一样直接 `AT+MIPCALL=1,1`。
 - 成功：行类型 `AT_LINE_MIPCALL`（行首 `+MIPCALL:`），且行内有 `"`，引号后第一个字符是 `0`–`9`（`mipcall_ok()`）。注释期望形态是 `+MIPCALL: 1,1,"10.x.x.x"`。代码不校验第一个 `1`，也不解析 IP。
 - 超时：10000 ms。次数：3。间隔：10000 ms。
 - 次数用尽：`MS_FAIL`。没天线时注释提到可能看到 `+CME ERROR: 100`，仍然要等满超时和次数。
@@ -86,7 +86,11 @@ AT+MQTTCONN=0,"139.196.196.93",31193,"afasfasd123","hc08797","<MQTT_PASSWD>"\r
 | user | `hc08797`（`MQTT_USER`） | 用户名 |
 | passwd | `<MQTT_PASSWD>`（`MQTT_PASSWD`） | 由 1106 配置提供，不要写进仓库 |
 
-- 固件**没有**发 `AT+MQTTCFG`。因此 keepalive、clean session 用模组默认值，不是固件写死的。手册《MQTT 用户手册》V6.8.6（`ac658/data/src/` 里的 zip，文件名 `MQTT用户手册_V6.8.6.pdf`）§2 `AT+MQTTCFG`：`<keepalive_time>` 默认 **120 秒**（0 或 60~65535）；`<clean_session>` 默认 **0**（恢复旧会话；1 才是新会话）。协议版本注释写当前只支持 MQTT 3.1.1。QoS 不在这条连接命令里，发布和订阅各自带，见第 5 节和第 1.7 节，都是 0。
+- 固件**没有**发 `AT+MQTTCFG`。因此保活和会话类型用模组默认值，不是固件写死的。手册《MQTT 用户手册》V6.8.6（`ac658/data/src/` 里的 zip，文件名 `MQTT用户手册_V6.8.6.pdf`）§2 的实际键名是：
+  - `AT+MQTTCFG="keepalive",<connect_id>[,<keepalive_time>]`。`<keepalive_time>` 默认 **120 秒**（0 或 60~65535）。
+  - `AT+MQTTCFG="clean",<connect_id>[,<clean_session>]`。`<clean_session>` 默认 **0**（恢复旧会话；1 才是新会话）。
+  - 这两条都只能在该 `connect_id` 的 MQTT 连接**创建前**配置。连接已经存在时再写会 `+CME ERROR`。
+  - 协议版本注释写当前只支持 MQTT 3.1.1。QoS 不在这条连接命令里，发布和订阅各自带，见第 3 节和第 1.7 节，都是 0。
 - 发送时机：PDP 成功后发，只发一次。
 - 前置：PDP 成功。同一个 `connect_id` 重复连接，手册写会返回错误，所以这里 `send_max=1`。
 - 成功判定**不是** `OK`。`OK` 只表示命令被接受。成功是之后的 `+MQTTURC:`，由 `conn_urc()` 处理：
@@ -180,7 +184,7 @@ v1 实现在 `mqtt_client.c` 的 `ipr_switch_busy()` / `ipr_local_baud()`，开�
 AT+MQTTPUB=0,"<topic>",<qos>,0,0,<payload_len>,"<payload>"\r
 ```
 
-- 五个尾部参数对上手册 §3.5：`qos`、`retain=0`（服务器不保留）、`dup=0`（新消息）、`msg_len`、可选的 `message`。v1 总是把 message 放进同一条 AT，**不**走省略 message 后的 `>` 数据模式。
+- 五个尾部参数对上手册 §3.5：`qos`、`retain=0`（服务器不保留）、`dup=0`（新消息）、`msg_len`、可选的 `message`。v1 总是把 message 放进同一条 AT，**不**走省略 message 后的数据模式。手册示例里进入数据模式时，`>` 后面直接跟数据，没有换行。1106 要在字节流里认出 `>`（后面可以有空格），不要按行去等这一提示。这一点还没在板上抓过原始字节，实现前要再确认。
 - 上行主题默认 `watch/ab5682c/data`（`MQTT_TOPIC`，也是 `SPI_DEFAULT_TOPIC`）。主机 PUB 帧可以自带主题，最长 `SPI_TOPIC_MAX`（63）字节，更长则 `mqtt_pub_message()` 拒绝。
 - 发送时机（`mqtt_pub_step()`）：`mqtt_raw.pending` 为真，且距上一次 `mqtt_pub.sent_at` 已满 `MQTT_PUB_MIN_MS`（**300 ms**）。订阅那一拍会先占用一轮并刷新 `sent_at`。两条 PUB 之间至少 300 ms。
 - 排队语义：`mqtt_pub_message()` 在 `pending` 仍为 1 时返回 0，调用方不能覆盖。SPI 侧因此是“上一条没发走就拒绝”，不是无界队列。非协议演示路径（`!SPI_PROTO_MODE` 的 `mqtt_pub_frame()`）才是“只留最新一帧”。
@@ -194,7 +198,7 @@ AT+MQTTPUB=0,"<topic>",<qos>,0,0,<payload_len>,"<payload>"\r
 - 超时：`MQTT_PUB_ACK_MS` = 3000 ms。只打错误日志并清掉 `waiting_ack`，**不重发、不改状态**。下一条只要再过 300 ms 就可以发。
 - 演示路径（`!SPI_PROTO_MODE`，`mqtt_pub_send()`）把载荷先变成小写 hex，再包成 `n=<发布序号> f=<帧序号> l=<真实长度> <hex>`，超长时 hex 只含前 `MQTT_PUB_FRAME_LEN`（32）字节并在末尾加 `..`。命令缓冲 192 字节，载荷缓冲 128 字节。这不是 SPI 正式协议那条路。
 
-**给 1106 的建议：** 透传之后不要再把二进制塞进带引号的 `<message>`。手册 §3.5 写明 `<message>` 可以省略，模组回 `>` 后进入数据模式，按 `<msg_len>` 收原始字节；ML307Y 在数据模式下长度 0~4000，输入达到指定长度或超过 10 s 就发送（注 19、注 20）。需要十六进制时，先 `AT+MQTTCFG="input_format",<connect_id>,1`（§2，`1` 是十六进制字符串，`0` 才是 ASCII）。QoS 0 仍以 `+MQTTPUB:` 作为发出确认。
+**给 1106 的建议：** 透传之后不要再把二进制塞进带引号的 `<message>`。手册 §3.5 写明 `<message>` 可以省略，模组回 `>` 后进入数据模式，按 `<msg_len>` 收原始字节；ML307Y 在数据模式下长度 0~4000，输入达到指定长度或超过 10 s 就发送（注 19、注 20）。提示符按上面说的在字节流里认。需要改收发编码时用 §2 的 `AT+MQTTCFG="encoding",<connect_id>[,<input_format>[,<output_format>]]`。`input_format`：0 是 ASCII，1 是十六进制字符串，2 是转义字符串。`output_format`：0 是原始字符串，1 是十六进制字符串。设置后立即生效，作用于 `MQTTPUB` 的 `<message>`。QoS 0 仍以 `+MQTTPUB:` 作为发出确认。
 
 ---
 
@@ -293,8 +297,9 @@ AT+MQTTPUB=0,"<topic>",<qos>,0,0,<payload_len>,"<payload>"\r
 
 - `at_cmd(cmd, expect, timeout_ms)`：发一条以 `\r` 结尾的命令，在 `timeout_ms` 内收集后续行。`expect` 可以是“出现 `OK`”、“出现匹配谓词的行”或“出现某条 URC”。超时返回失败，不把更早的 `OK` 算进这一次。命令和 URC 分两条通道，避免 `MQTTCONN` 的 `OK` 被当成连上。
 - `at_on_urc(cb)`：连接建立之后所有 `+MQTTURC` 都进回调，带上引号里的类型字符串。`publish` 按第 4.2 节用 `payload_len` 截取；`total_len > payload_len` 时按 512 字节分包规则把后续包拼完再交给业务。
-- `mqtt_connect(host, port, client_id, user, passwd)`：内部可先 `AT+MQTTCFG` 设 keepalive / clean session（若要和 v1 行为一致，就不要设，沿用默认 120 s 和 clean session 0），再 `AT+MQTTCONN`。成功条件用手册的 `conn` 状态 0，拒绝（状态 3）不要用同一组账号重试。密码只来自 1106 配置。
+- `mqtt_connect(host, port, client_id, user, passwd)`：连接创建前如需改默认值，用 `AT+MQTTCFG="keepalive",<id>,<keepalive_time>` 和 `AT+MQTTCFG="clean",<id>,<clean_session>`。这两条只能在连接创建前发。要和 v1 行为一致就不要发，沿用默认 120 秒和 clean session 0。然后再 `AT+MQTTCONN`。成功条件用手册的 `conn` 状态 0。状态 3（服务器拒绝）不自动重连，也不要用同一组账号重试。密码只来自 1106 配置。
+- 重连：模组默认会自动重连。手册 §2 的 `AT+MQTTCFG="reconn",<id>[,<reconn_times>[,<reconn_interval>[,<mode>]]]` 只能在连接前改。默认 `reconn_times=3`、`reconn_interval=20` 秒、`mode=0`（固定间隔；`mode=1` 才是按倍数拉开间隔）。`conn` 状态 1、5、6 先等模组自己回到 0，回到 0 后再订一次主题。状态 2 或 4、大约 90 秒还没回到 0、或者 `AT+MQTTSTATE=0` 回 3 时，1106 主动发 `AT+MQTTDISC=0`，然后从 `AT+MIPCALL` 检查起重走 `AT+MQTTCONN`。状态 3 不走这条自动重连。
 - `mqtt_sub(topic, qos)`：`AT+MQTTSUB`，等 `suback` 的 `code < 128`。断线重连后必须再订。v1 下行主题是 `watch/ab5682c/down`，QoS 0。
-- `mqtt_pub(topic, payload, qos)`：优先用手册 §3.5 的数据模式（先写 `msg_len`，等 `>`，再写原始字节），这样不受 `"` 和 `\` 限制。若仍用内联引号，就保持 v1 的可打印 ASCII 限制，并保证 `msg_len` 与字节数一致。两条之间至少隔 300 ms。QoS 0 以 `+MQTTPUB:` 为成功，3 s 无回执记失败。上行主题 v1 是 `watch/ab5682c/data`。
+- `mqtt_pub(topic, payload, qos)`：优先用手册 §3.5 的数据模式（先写 `msg_len`，在字节流里看到 `>`，允许后面跟空格，再写原始字节，不要按行等提示符；`>` 的原始字节还要上板抓一次确认）。这样不受 `"` 和 `\` 限制。若仍用内联引号，就保持 v1 的可打印 ASCII 限制，并保证 `msg_len` 与字节数一致。两条之间至少隔 300 ms。QoS 0 以 `+MQTTPUB:` 为成功，3 s 无回执记失败。上行主题 v1 是 `watch/ab5682c/data`。十六进制收发用 `AT+MQTTCFG="encoding",<id>,<input_format>[,<output_format>]`，不要写成 `"input_format"`。
 - `mqtt_csq()`：`AT+CSQ`，解析 `+CSQ: <rssi>,<ber>`。v1 是连接成功后每 10 s 一次，不阻塞发布。
 - 开机不要在 1106 上做 115200 / `AT+IPR=921600`。等 658 的 v2 `STATUS` 里模组就绪再发业务 AT。
