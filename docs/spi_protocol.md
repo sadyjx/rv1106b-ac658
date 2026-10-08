@@ -20,7 +20,7 @@ CON8 同名对接。主机 MOSI → 从机 DI（PF2），主机 MISO → 从机 
 | PHY_INT | CON8 脚 5 | R31 22Ω | PB5，GPIO 输出，高有效 |
 | PHY_RST | CON8 脚 6 | R32 22Ω | PA4，GPIO 输入，低有效 |
 
-原理图 `JS01_4G_V10` 第 3 页：U6 脚 22 的网络名就是 PA4，符号上没有把这根脚接到芯片复位。`RESET_N` 是 ML307Y 的脚 15，和 CON8 不是一根线。所以 PHY_RST 按普通 GPIO 做：内部上拉，读到低就 `WDT_RST()` 软复位。PA4 也能复用成 SPI1CLK（WS2812），当前 `UART1_EN=1` 时那条演示不会跑，正式协议把 PA4 固定成 GPIO 输入。
+原理图 `JS01_4G_V10` 第 3 页：U6 脚 22 的网络名就是 PA4，符号上没有把这根脚接到芯片复位。`RESET_N` 是 ML307Y 的脚 15，和 CON8 不是一根线。所以 PHY_RST 按普通 GPIO 做：内部上拉，读到低就 `WDT_RST()` 软复位。2026-10-08 实测：1106 把 GPIO1_B2（Linux 42，CON8 脚 6）拉低 12.4 ms 后，调试口 `PHY_RST low` 到开机 banner 约 106 ms，不是约 2 s。这根脚要马上松开，一直拉低会反复复位。1106 上 GPIO1_B1（PHY_INT，Linux 41）和 GPIO1_B2 默认是 SDMMC0_CLK/CMD（IOMUX `0x20180028`），改成 GPIO 才能用；PHY_RST 不能配下拉，空闲保持输入。PA4 也能复用成 SPI1CLK（WS2812），当前 `UART1_EN=1` 时那条演示不会跑，正式协议把 PA4 固定成 GPIO 输入。
 
 PHY_INT 在有待读回复，或下行队列里还有数据时为高。主机开始移出这条回复（本帧第一个时钟）后拉低；若 CS 上升时又有新回复或队列仍非空，再拉高。空闲回复（cmd=0）不拉高。
 
