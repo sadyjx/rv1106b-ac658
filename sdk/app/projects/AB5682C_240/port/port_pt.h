@@ -22,5 +22,6 @@ void pt_uart_rx(const u8 *buf, u16 len);
 u8   pt_dma_active(void);
 void pt_dma_on_cs(u8 cs_high);
 u8   pt_want_int(void);
+void pt_dma_note_bad(void);
 
 #endif

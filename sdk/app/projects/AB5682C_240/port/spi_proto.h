@@ -64,7 +64,7 @@
 #define SPI_BLK_ST_CRC      2
 #define SPI_BLK_ST_NONE     0xFF
 
-#define SPI_CTRL_RESET      1
+#define SPI_CTRL_RESET      1   /* 看门狗复位 658 自身，不是模组 */
 #define SPI_CTRL_BAUD       2
 #define SPI_CTRL_FLUSH      3
 #define SPI_CTRL_HINT       4
