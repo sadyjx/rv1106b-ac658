@@ -184,7 +184,7 @@ v1 实现在 `mqtt_client.c` 的 `ipr_switch_busy()` / `ipr_local_baud()`，开�
 AT+MQTTPUB=0,"<topic>",<qos>,0,0,<payload_len>,"<payload>"\r
 ```
 
-- 五个尾部参数对上手册 §3.5：`qos`、`retain=0`（服务器不保留）、`dup=0`（新消息）、`msg_len`、可选的 `message`。v1 总是把 message 放进同一条 AT，**不**走省略 message 后的数据模式。手册示例里进入数据模式时，`>` 后面直接跟数据，没有换行。1106 要在字节流里认出 `>`（后面可以有空格），不要按行去等这一提示。这一点还没在板上抓过原始字节，实现前要再确认。
+- 五个尾部参数对上手册 §3.5：`qos`、`retain=0`（服务器不保留）、`dup=0`（新消息）、`msg_len`、可选的 `message`。v1 总是把 message 放进同一条 AT，不走省略 message 后的数据模式。1106 走数据模式时，提示符规则见下面「数据模式提示符」。
 - 上行主题默认 `watch/ab5682c/data`（`MQTT_TOPIC`，也是 `SPI_DEFAULT_TOPIC`）。主机 PUB 帧可以自带主题，最长 `SPI_TOPIC_MAX`（63）字节，更长则 `mqtt_pub_message()` 拒绝。
 - 发送时机（`mqtt_pub_step()`）：`mqtt_raw.pending` 为真，且距上一次 `mqtt_pub.sent_at` 已满 `MQTT_PUB_MIN_MS`（**300 ms**）。订阅那一拍会先占用一轮并刷新 `sent_at`。两条 PUB 之间至少 300 ms。
 - 排队语义：`mqtt_pub_message()` 在 `pending` 仍为 1 时返回 0，调用方不能覆盖。SPI 侧因此是“上一条没发走就拒绝”，不是无界队列。非协议演示路径（`!SPI_PROTO_MODE` 的 `mqtt_pub_frame()`）才是“只留最新一帧”。
@@ -198,7 +198,13 @@ AT+MQTTPUB=0,"<topic>",<qos>,0,0,<payload_len>,"<payload>"\r
 - 超时：`MQTT_PUB_ACK_MS` = 3000 ms。只打错误日志并清掉 `waiting_ack`，**不重发、不改状态**。下一条只要再过 300 ms 就可以发。
 - 演示路径（`!SPI_PROTO_MODE`，`mqtt_pub_send()`）把载荷先变成小写 hex，再包成 `n=<发布序号> f=<帧序号> l=<真实长度> <hex>`，超长时 hex 只含前 `MQTT_PUB_FRAME_LEN`（32）字节并在末尾加 `..`。命令缓冲 192 字节，载荷缓冲 128 字节。这不是 SPI 正式协议那条路。
 
-**给 1106 的建议：** 透传之后不要再把二进制塞进带引号的 `<message>`。手册 §3.5 写明 `<message>` 可以省略，模组回 `>` 后进入数据模式，按 `<msg_len>` 收原始字节；ML307Y 在数据模式下长度 0~4000，输入达到指定长度或超过 10 s 就发送（注 19、注 20）。提示符按上面说的在字节流里认。需要改收发编码时用 §2 的 `AT+MQTTCFG="encoding",<connect_id>[,<input_format>[,<output_format>]]`。`input_format`：0 是 ASCII，1 是十六进制字符串，2 是转义字符串。`output_format`：0 是原始字符串，1 是十六进制字符串。设置后立即生效，作用于 `MQTTPUB` 的 `<message>`。QoS 0 仍以 `+MQTTPUB:` 作为发出确认。
+**数据模式提示符（已定稿，2026-10-08 上板）：** 透传之后不要再把二进制塞进带引号的 `<message>`。手册 §3.5 写明 `<message>` 可以省略，模组进入数据模式后按 `<msg_len>` 收原始字节；ML307Y 在数据模式下长度 0~4000，输入达到指定长度或超过 10 s 就发送（注 19、注 20）。
+
+发 `AT+MQTTPUB=...,<len>\r`（不带 `<message>`）之后，ML307Y 三次发布回的原始字节都是 `0D 0A 3E 20`，也就是 CR、LF、`>`、空格。`>` 后面没有换行。
+
+不能按“等一整行”去等 `>`。行解析会把 `>` 前面的 CR/LF 当成行尾，提示符就丢了。必须在字节流里匹配 `>`：匹配前跳过 CR、LF、空格和 Tab，`>` 后面的那个空格也要吃掉或忽略，然后再写原始载荷。
+
+需要改收发编码时用 §2 的 `AT+MQTTCFG="encoding",<connect_id>[,<input_format>[,<output_format>]]`。`input_format`：0 是 ASCII，1 是十六进制字符串，2 是转义字符串。`output_format`：0 是原始字符串，1 是十六进制字符串。设置后立即生效，作用于 `MQTTPUB` 的 `<message>`。QoS 0 仍以 `+MQTTPUB:` 作为发出确认。
 
 ---
 
@@ -300,6 +306,17 @@ AT+MQTTPUB=0,"<topic>",<qos>,0,0,<payload_len>,"<payload>"\r
 - `mqtt_connect(host, port, client_id, user, passwd)`：连接创建前如需改默认值，用 `AT+MQTTCFG="keepalive",<id>,<keepalive_time>` 和 `AT+MQTTCFG="clean",<id>,<clean_session>`。这两条只能在连接创建前发。要和 v1 行为一致就不要发，沿用默认 120 秒和 clean session 0。然后再 `AT+MQTTCONN`。成功条件用手册的 `conn` 状态 0。状态 3（服务器拒绝）不自动重连，也不要用同一组账号重试。密码只来自 1106 配置。
 - 重连：模组默认会自动重连。手册 §2 的 `AT+MQTTCFG="reconn",<id>[,<reconn_times>[,<reconn_interval>[,<mode>]]]` 只能在连接前改。默认 `reconn_times=3`、`reconn_interval=20` 秒、`mode=0`（固定间隔；`mode=1` 才是按倍数拉开间隔）。`conn` 状态 1、5、6 先等模组自己回到 0，回到 0 后再订一次主题。状态 2 或 4、大约 90 秒还没回到 0、或者 `AT+MQTTSTATE=0` 回 3 时，1106 主动发 `AT+MQTTDISC=0`，然后从 `AT+MIPCALL` 检查起重走 `AT+MQTTCONN`。状态 3 不走这条自动重连。
 - `mqtt_sub(topic, qos)`：`AT+MQTTSUB`，等 `suback` 的 `code < 128`。断线重连后必须再订。v1 下行主题是 `watch/ab5682c/down`，QoS 0。
-- `mqtt_pub(topic, payload, qos)`：优先用手册 §3.5 的数据模式（先写 `msg_len`，在字节流里看到 `>`，允许后面跟空格，再写原始字节，不要按行等提示符；`>` 的原始字节还要上板抓一次确认）。这样不受 `"` 和 `\` 限制。若仍用内联引号，就保持 v1 的可打印 ASCII 限制，并保证 `msg_len` 与字节数一致。两条之间至少隔 300 ms。QoS 0 以 `+MQTTPUB:` 为成功，3 s 无回执记失败。上行主题 v1 是 `watch/ab5682c/data`。十六进制收发用 `AT+MQTTCFG="encoding",<id>,<input_format>[,<output_format>]`，不要写成 `"input_format"`。
+- `mqtt_pub(topic, payload, qos)`：优先用手册 §3.5 的数据模式。先写 `msg_len`，再在字节流里匹配 `>`：匹配前跳过 CR、LF、空格和 Tab，`>` 后的空格也吃掉，然后写原始载荷。板上抓到的提示是 `0D 0A 3E 20`，不能按行等。这样不受 `"` 和 `\` 限制。若仍用内联引号，就保持 v1 的可打印 ASCII 限制，并保证 `msg_len` 与字节数一致。两条之间至少隔 300 ms。QoS 0 以 `+MQTTPUB:` 为成功，3 s 无回执记失败。上行主题 v1 是 `watch/ab5682c/data`。十六进制收发用 `AT+MQTTCFG="encoding",<id>,<input_format>[,<output_format>]`，不要写成 `"input_format"`。
 - `mqtt_csq()`：`AT+CSQ`，解析 `+CSQ: <rssi>,<ber>`。v1 是连接成功后每 10 s 一次，不阻塞发布。
 - 开机不要在 1106 上做 115200 / `AT+IPR=921600`。等 658 的 v2 `STATUS` 里模组就绪再发业务 AT。
+
+---
+
+## 8. 1106 侧实测记录（2026-10-08）
+
+沿用已有连接：`AT+MIPCALL?` 已经有 IP 就跳过拨号；`AT+MQTTSTATE=0` 返回 2 就跳过 `MQTTCONN`，直接重订阅。这样走之后不再出现 607 / `CME ERROR: 50`。
+
+- 上行：`hello`、含 `"` 和 `\` 的 14 字节文本、hex `00FF22615C`，对端收到的内容和发出去的一致。
+- 下行：100 字节和 1000 字节都完整。1000 字节跨过 512 字节分包，已经拼好。
+- `AT+CSQ`：rssi=26，ber=99。
+- `--mqtt-fresh`：`AT+MQTTDISC` 得到 conn 状态 2，再 `AT+MQTTCONN` 得到 conn 状态 0，随后 `suback` 正常。
