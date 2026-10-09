@@ -12,6 +12,7 @@
 #define PT_TX_MASK      (PT_TX_CAP - 1)
 #define PT_TX_BOUNCE    2048
 #define PT_BOOT_MS      4000
+#define PT_HS_RETRY_MS  1000
 #define PT_DMA_MS       500
 #define PT_CS_LOW_MS    100
 #define PT_BAD_MAX      8
@@ -869,19 +870,42 @@ static void hs_send(const char *s)
     hs_ok = 0;
 }
 
+/* 从 115200 的 AT 重新开始。失败后也走这里，不把 modem 写成就绪。 */
+static void hs_begin(void)
+{
+    uart_baud = 115200;
+    uart1_set_baud(115200);
+    modem_state = 1;
+    hs_step = 0;
+    flags = (u8)(flags & (u8)~SPI_FL_MODEM_READY);
+    hs_send("AT\r");
+}
+
+/* 这一轮没拿到 OK。保持未就绪，过 PT_HS_RETRY_MS 再由 handshake 重试。 */
+static void hs_give_up(void)
+{
+    baud_pending = 0;
+    c_hs_fail++;
+    flags = (u8)(flags & (u8)~SPI_FL_MODEM_READY);
+    modem_state = 4;
+    hs_at = co_tick_get();
+}
+
 static void handshake(void)
 {
     u32 now = co_tick_get();
-    if (modem_state == 3 || modem_state == 4)
+    if (modem_state == 3)
         return;
+    if (modem_state == 4) {
+        if ((u32)(now - hs_at) < PT_HS_RETRY_MS)
+            return;
+        hs_begin();
+        return;
+    }
     if (modem_state == 0) {
         if ((u32)(now - boot_at) < PT_BOOT_MS)
             return;
-        uart_baud = 115200;
-        uart1_set_baud(115200);
-        modem_state = 1;
-        hs_step = 0;
-        hs_send("AT\r");
+        hs_begin();
         return;
     }
     if (pull_ok()) {
@@ -917,8 +941,7 @@ static void handshake(void)
         hs_send("AT\r");
         return;
     }
-    c_hs_fail++;
-    modem_state = 4;
+    hs_give_up();
 }
 
 static void baud_job(void)
@@ -929,10 +952,7 @@ static void baud_job(void)
         if (!pull_ok()) {
             if ((u32)(co_tick_get() - hs_at) < 1500)
                 return;
-            baud_pending = 0;
-            c_hs_fail++;
-            modem_state = 3;
-            uart1_set_baud(uart_baud);
+            hs_give_up();
             return;
         }
         if (baud_target == 0)
@@ -951,9 +971,7 @@ static void baud_job(void)
         }
         if ((u32)(co_tick_get() - hs_at) < 1500)
             return;
-        baud_pending = 0;
-        c_hs_fail++;
-        modem_state = 3;
+        hs_give_up();
     }
 }
 

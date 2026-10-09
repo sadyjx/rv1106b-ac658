@@ -251,6 +251,15 @@ int main(void)
     }
 
     bsp_sys_init();
+#if !GUI_EN
+    /* JS01：PA6 网络名 4G_PWREN，接到 4G 电源 SY8113 的 EN。
+       gui_init/tft_init 以前把这脚当 TE 开上拉，模组才有电。
+       不走 tft_init 时改成推挽拉高，否则 AT 没有 OK。 */
+    GPIOAFEN &= ~BIT(6);
+    GPIOADE  |= BIT(6);
+    GPIOASET  = BIT(6);
+    GPIOADIR &= ~BIT(6);
+#endif
 #if	DONGLE_AUTH_EN
     if (check_uid_entryption() == false) {
         printf("Dongle authorization verification failed!\n");
