@@ -58,6 +58,7 @@
 
 #define SPI_BLK_ARM         1
 #define SPI_BLK_GO          2
+#define SPI_BLK_ARMGO       3   /* ARM+GO 合一帧：校验同 ARM，通过立刻武装 DMA */
 #define SPI_BLK_PHASE_ARM   1
 #define SPI_BLK_PHASE_RESULT 3
 #define SPI_BLK_ST_OK       0

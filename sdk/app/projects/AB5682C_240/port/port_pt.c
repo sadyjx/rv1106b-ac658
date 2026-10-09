@@ -665,6 +665,54 @@ static void on_blk_up(const spi_frame_t *in)
         dma_kick(dma_ptr, dma_len, 1);
         return;
     }
+    if (sub == SPI_BLK_ARMGO) {
+        /* ARM+GO 合一帧：校验同 ARM，过了立刻按 GO 武装 DMA，省一拍控制帧。
+           成功时不装回复（dma_kick 拉高 PHY_INT 表示可以发块），块结果仍由
+           finish_dma 装进 MISO，随下一帧控制帧带回。拒绝路径（BUSY/OFFSET/
+           TOO_BIG）都有回复，且进幂等表；成功的同一 seq 重发被 go_up_seq 挡住。 */
+        if (in->len < 8) {
+            err_code(in->seq, SPI_ERR_BAD_LEN);
+            return;
+        }
+        if (go_up_on && in->seq == go_up_seq)
+            return;
+        id = in->data[1];
+        tx_off = spi_get_be16(in->data + 2);
+        blen = spi_get_be16(in->data + 4);
+        crc = spi_get_be16(in->data + 6);
+        if (blen == 0 || blen > SPI_BLK_MAX) {
+            err_code(in->seq, SPI_ERR_TOO_BIG);
+            return;
+        }
+        if (tx_off != flow.tx_expect) {
+            err_off(in->seq);
+            return;
+        }
+        if (dma_on || tx_free() < blen) {
+            u8 e[3];
+            e[0] = SPI_ERR_BUSY;
+            spi_put_be16(e + 1, tx_free());
+            reply_err(in->seq, e, 3);
+            return;
+        }
+        armed = 1;
+        arm_id = id;
+        arm_len = blen;
+        arm_crc = crc;
+        go_up_on = 1;
+        go_up_seq = in->seq;
+        dma_id = id;
+        dma_len = blen;
+        dma_crc = crc;
+        dma_seq = in->seq;
+        dma_dir = 1;
+        dma_hold = blen;
+        dma_gen = ring_gen;
+        dma_ptr = tx_bounce;
+        dma_t0 = co_tick_get();
+        dma_kick(dma_ptr, dma_len, 1);
+        return;
+    }
     if (sub != SPI_BLK_ARM || in->len < 8) {
         err_code(in->seq, SPI_ERR_BAD_LEN);
         return;
