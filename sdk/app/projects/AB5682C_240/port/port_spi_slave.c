@@ -366,6 +366,9 @@ static volatile u8 img_mode;
 static volatile u8 img_done;
 static volatile u8 img_abort;
 
+/* 块异常或外设重置时预装的 0xFF BAD_FRAME。init 里编码，ISR 里只拷贝。 */
+static u8 fallback_frm[SPI_FRAME_SIZE];
+
 AT_SPI
 static void proto_arm_int(void)
 {
@@ -680,6 +683,17 @@ static void proto_commit(void)
     rx_n = 0;
 }
 
+/* 调用方已经关掉 SPI 字节中断。把 MISO 装回一帧完整 BAD_FRAME，PHY_INT 保持低。 */
+AT_SPI
+static void spi_slave_preload_fallback(void)
+{
+    memcpy(tx, fallback_frm, SPI_FRAME_SIZE);
+    tx_pos = 0;
+    tx_cmd = SPI_CMD_ERR;
+    SPI1BUF = tx[0];
+    PHY_INT_LOW();
+}
+
 /* 调用方已经关中断。 */
 AT_SPI
 void spi_slave_dma_discard_rx(void)
@@ -687,7 +701,28 @@ void spi_slave_dma_discard_rx(void)
     (void)SPI1BUF;
     SPI1CPND = BIT(16);
     rx_n = 0;
-    rx_discard = 1;
+    rx_discard = 0;
+    spi_slave_preload_fallback();
+}
+
+AT_SPI
+void spi_slave_hw_reset(void)
+{
+    GLOBAL_INT_DISABLE();
+    (void)spi_byte_irq_mask();
+    SPI1DMACNT = 0;
+    SPI1CON = 0;
+    SPI1CPND = BIT(16);
+    (void)SPI1BUF;
+    SPI1CPND = BIT(16);
+    SPI1CON = BIT(4) | BIT(1) | BIT(0);
+    rx_n = 0;
+    rx_ready = 0;
+    rx_discard = 0;
+    rx_lost = 0;
+    spi_slave_preload_fallback();
+    SPI1CON |= BIT(7);
+    GLOBAL_INT_RESTORE();
 }
 
 AT(.com_text.isr)
@@ -700,11 +735,10 @@ static void proto_rx_byte(void)
     b = (u8)SPI1BUF;
     SPI1CPND = BIT(16);
     if (rx_discard) {
-        if (SPI_CS_IS_HIGH()) {
-            rx_n = 0;
-            return;
-        }
+        rx_n = 0;
         rx_discard = 0;
+        if (SPI_CS_IS_HIGH())
+            return;
     }
 
     n = rx_n;
@@ -832,6 +866,15 @@ void spi_slave_init(void)
     idem_pend = 0;
     idem_on[0] = idem_on[1] = idem_on[2] = idem_on[3] = 0;
 
+    memset(&empty, 0, sizeof(empty));
+    empty.version = SPI_VERSION;
+    empty.cmd = SPI_CMD_ERR;
+    empty.seq = 0;
+    empty.len = 12;
+    empty.data[0] = SPI_ERR_BAD_FRAME;
+    empty.data[1] = 4;
+    if (spi_frame_encode(&empty, fallback_frm) != 0)
+        memset(fallback_frm, 0, sizeof fallback_frm);
     memset(&empty, 0, sizeof(empty));
     empty.version = SPI_VERSION;
     proto_load(&empty);

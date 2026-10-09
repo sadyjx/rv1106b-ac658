@@ -76,7 +76,7 @@
 #define SPI_FLUSH_RX        0x02
 #define SPI_FLUSH_ZERO      0x04
 
-#define SPI_STATUS_LEN      44
+#define SPI_STATUS_LEN      48
 
 typedef struct {
     uint8_t  version;

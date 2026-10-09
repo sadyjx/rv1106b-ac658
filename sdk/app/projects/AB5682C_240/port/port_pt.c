@@ -15,6 +15,7 @@
 #define PT_HS_RETRY_MS  1000
 #define PT_DMA_MS       500
 #define PT_CS_LOW_MS    100
+#define PT_SPI_IDLE_MS  20
 #define PT_BAD_MAX      8
 #define PT_HINT_DEF     256
 #define PT_UART_BUDGET  256
@@ -22,6 +23,9 @@
 
 #define AT_SPI __attribute__((section(".com_text.spi"), noinline))
 #define AT_ISR __attribute__((section(".com_text.isr"), noinline))
+
+AT_SPI
+static void dma_hw_byte(void);
 
 static u8  rx_mem[PT_RX_CAP];
 static u8  tx_bounce[PT_TX_BOUNCE] __attribute__((aligned(4)));
@@ -39,11 +43,14 @@ static u32 uart_baud;
 static u16 blk_hint = PT_HINT_DEF;
 static u16 c_ok, c_size, c_crc, c_fmt, c_rx_drop, c_uart;
 static u16 c_blk_ok, c_blk_fail, c_rewind, c_hs_fail;
+static u16 c_spi_reset, c_blk_abort;
 static u32 boot_at;
 
 static volatile u8 dma_on;
 static volatile u8 dma_done;
 static volatile u8 dma_abort;
+/* 1：CS 已抬高且 DMA 收完。2：CS 已抬高但没收完。主循环据此出结果。 */
+static volatile u8 dma_exit;
 static u8  dma_dir;
 static u8  dma_id;
 static u16 dma_len;
@@ -65,6 +72,8 @@ static u32 baud_target;
 static u8  cs_hold;
 static u8  cs_fired;
 static u32 cs_t0;
+static u8  cs_idle_mark;
+static u32 cs_idle_t0;
 static u8  bad_n;
 static u8  reset_req;
 static u8  go_up_on;
@@ -154,12 +163,20 @@ void pt_dma_on_cs(u8 cs_high)
 {
     if (!dma_on)
         return;
+    /* 块一开始就把 PHY_INT 拉低。主机发完块之后要等它再次拉高，
+       那时候已经回到逐字节并且 MISO 上是一帧完整回复。 */
+    PHY_INT_LOW();
     if (SPI1CON & BIT(16)) {
         SPI1CPND = BIT(16);
         dma_done = 1;
     }
-    if (cs_high && !dma_done)
+    if (!cs_high)
+        return;
+    if (!dma_done)
         dma_abort = 1;
+    if (!dma_exit)
+        dma_exit = dma_done ? 1 : 2;
+    dma_hw_byte();
 }
 
 /* proto_arm_int 在关中断时调用。sync_rx_end / spi_flow_rx_unsent 在 Flash，不能再调。 */
@@ -302,6 +319,8 @@ static void on_status(const spi_frame_t *in)
     spi_put_be16(b + 33, c_rewind);
     spi_put_be16(b + 35, c_hs_fail);
     spi_put_be32(b + 37, (u32)PT_FW_BUILD);
+    spi_put_be16(b + 44, c_spi_reset);
+    spi_put_be16(b + 46, c_blk_abort);
     up = co_tick_get() / 1000;
     if (up > 0xFFFFFF)
         up = 0xFFFFFF;
@@ -330,18 +349,22 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
     GLOBAL_INT_RESTORE();
 }
 
-/* 调用方已经关中断。清完成/中止标志，SPI 回到逐字节。 */
+/* 调用方已经关中断，或本函数自己先关掉字节中断。
+   写 SPI1DMACNT 才会启动 DMA；这里写 0 把它停掉，再回到 RXSEL 逐字节。
+   MISO 先预装 BAD_FRAME，PHY_INT 保持低，等真正的回复装好再拉高。 */
 AT_SPI
 static void dma_hw_byte(void)
 {
     dma_on = 0;
     SPI1CON &= ~BIT(7);
+    SPI1DMACNT = 0;
     SPI1CPND = BIT(16);
     SPI1CON = BIT(4) | BIT(1) | BIT(0);
-    SPI1CON |= BIT(7);
+    SPI1CPND = BIT(16);
     dma_done = 0;
     dma_abort = 0;
     spi_slave_dma_discard_rx();
+    SPI1CON |= BIT(7);
 }
 
 AT_SPI
@@ -398,6 +421,18 @@ static void dma_force(void)
 }
 
 AT_SPI
+static void spi_recover(void)
+{
+    dma_on = 0;
+    dma_done = 0;
+    dma_abort = 0;
+    dma_exit = 0;
+    if (c_spi_reset != 0xFFFF)
+        c_spi_reset++;
+    spi_slave_hw_reset();
+}
+
+AT_SPI
 void pt_dma_note_bad(void)
 {
     GLOBAL_INT_DISABLE();
@@ -408,11 +443,39 @@ void pt_dma_note_bad(void)
         return;
     }
     bad_n = 0;
-    if (dma_on && !dma_done)
-        dma_abort = 1;
-    else if (!dma_on)
-        dma_hw_byte();
+    spi_recover();
     GLOBAL_INT_RESTORE();
+}
+
+/* CS 空闲仍停在 DMA，或字节中断被关。正常逐字节不进这里。 */
+AT_SPI
+static void spi_idle_recover(void)
+{
+    GLOBAL_INT_DISABLE();
+    if (dma_on || !(SPI1CON & BIT(7)))
+        spi_recover();
+    GLOBAL_INT_RESTORE();
+}
+
+AT_SPI
+static void dma_on_cs_high(void)
+{
+    GLOBAL_INT_DISABLE();
+    if (dma_on && SPI_CS_IS_HIGH())
+        pt_dma_on_cs(1);
+    GLOBAL_INT_RESTORE();
+}
+
+AT_SPI
+static u8 dma_take_exit(void)
+{
+    u8 exit;
+
+    GLOBAL_INT_DISABLE();
+    exit = dma_exit;
+    dma_exit = 0;
+    GLOBAL_INT_RESTORE();
+    return exit;
 }
 
 static void result_up(u8 status)
@@ -428,39 +491,55 @@ static void result_up(u8 status)
     reply(SPI_CMD_BLK_UP, dma_seq, b, 7);
 }
 
+static void finish_abort(void)
+{
+    c_blk_fail++;
+    if (c_blk_abort != 0xFFFF)
+        c_blk_abort++;
+    dma_hold = 0;
+    armed = 0;
+    err_code(dma_seq, SPI_ERR_BLK);
+}
+
 static void finish_dma(void)
 {
     u8 done;
     u8 ab;
     u8 rc;
+    u8 exit;
     u8 status;
     u16 got;
 
-    done = 0;
-    ab = 0;
-    rc = dma_take(&done, &ab);
-    if (rc == 0)
+    exit = dma_take_exit();
+    if (exit == 2) {
+        finish_abort();
         return;
-    if (rc == 2) {
-        if ((u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
-            return;
-        dma_mark_abort();
-        rc = dma_take(&done, &ab);
-        if (rc != 1)
-            return;
     }
-    if (ab && !done) {
-        c_blk_fail++;
-        dma_hold = 0;
-        armed = 0;
-        err_code(dma_seq, SPI_ERR_BLK);
-        return;
+    if (exit == 0) {
+        done = 0;
+        ab = 0;
+        rc = dma_take(&done, &ab);
+        if (rc == 0)
+            return;
+        if (rc == 2) {
+            if ((u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
+                return;
+            dma_mark_abort();
+            rc = dma_take(&done, &ab);
+            if (rc != 1)
+                return;
+        }
+        if (ab && !done) {
+            finish_abort();
+            return;
+        }
     }
     if (dma_dir == 1) {
         /* FLUSH 把环清掉之后，这块不能再提交，否则偏移和指针会错开。 */
         if (dma_gen != ring_gen) {
             dma_hold = 0;
             armed = 0;
+            finish_abort();
             return;
         }
         got = spi_crc16(tx_bounce, dma_len);
@@ -804,7 +883,7 @@ static void on_ctrl(const spi_frame_t *in)
         flags = (u8)(flags & (u8)~(SPI_FL_RX_OVF | SPI_FL_UART_ERR));
         c_ok = c_size = c_crc = c_fmt = 0;
         c_rx_drop = c_uart = c_blk_ok = c_blk_fail = 0;
-        c_rewind = c_hs_fail = 0;
+        c_rewind = c_hs_fail = c_spi_reset = c_blk_abort = 0;
         reply(SPI_CMD_CTRL, in->seq, b, 2);
         return;
     }
@@ -1027,6 +1106,9 @@ void pt_init(void)
     dma_hold = 0;
     ring_gen = 0;
     dma_gen = 0;
+    dma_exit = 0;
+    c_spi_reset = 0;
+    c_blk_abort = 0;
 }
 
 static void watch_cs(void)
@@ -1065,8 +1147,21 @@ static void baud_start(void)
 
 void pt_poll(void)
 {
+    u32 now;
+
     watch_cs();
+    dma_on_cs_high();
     finish_dma();
+    now = co_tick_get();
+    if (!SPI_CS_IS_HIGH()) {
+        cs_idle_mark = 0;
+    } else if (!cs_idle_mark) {
+        cs_idle_mark = 1;
+        cs_idle_t0 = now;
+    } else if ((u32)(now - cs_idle_t0) >= PT_SPI_IDLE_MS) {
+        spi_idle_recover();
+        cs_idle_t0 = now;
+    }
     if (baud_pending && hs_step < 10)
         baud_start();
     if (baud_pending)
@@ -1074,7 +1169,7 @@ void pt_poll(void)
     else
         handshake();
     uart_tx();
-    if (pt_want_int())
+    if (!dma_on && pt_want_int())
         PHY_INT_HIGH();
     if (reset_req) {
         WDT_RST();
