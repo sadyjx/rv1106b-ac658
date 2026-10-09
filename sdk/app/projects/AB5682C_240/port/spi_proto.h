@@ -34,6 +34,7 @@
 #define SPI_ERR_BLK         7
 #define SPI_ERR_OFFSET      8
 #define SPI_ERR_NOT_SUPPORTED 9
+#define SPI_ERR_BAD_FRAME   10  /* 本拍 CS 无法解码。data[1] 起的布局见协议文档 */
 
 #define SPI_DEC_OK          0
 #define SPI_DEC_MAGIC       1

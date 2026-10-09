@@ -102,6 +102,7 @@ static void test_xfer_parse(void)
     expect(spi_xfer_parse(raw, 3, &tx_off, &rx_ack, &pl, &n, &err) != 0 && err == SPI_ERR_BAD_LEN,
            "short xfer is BAD_LEN");
     expect(SPI_CMD_XFER == 0x10 && SPI_ERR_OFFSET == 8 && SPI_ERR_NOT_SUPPORTED == 9, "new ids");
+    expect(SPI_ERR_BAD_FRAME == 10, "bad frame id");
     expect(SPI_CMD_PING == 1 && SPI_CMD_STATUS == 2, "ping and status kept");
 }
 

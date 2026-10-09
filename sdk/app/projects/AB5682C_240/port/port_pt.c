@@ -56,6 +56,10 @@ static u8  cs_fired;
 static u32 cs_t0;
 static u8  bad_n;
 static u8  reset_req;
+static u8  go_up_on;
+static u16 go_up_seq;
+static u8  go_dn_on;
+static u16 go_dn_seq;
 
 #if PT_BLK_DN_PAD
 static u8 dn_pad_mem[PT_CAP];
@@ -293,10 +297,10 @@ AT_SPI
 static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
 {
     GLOBAL_INT_DISABLE();
+    SPI1CON &= ~BIT(7);
     dma_done = 0;
     dma_abort = 0;
     dma_on = 1;
-    SPI1CON &= ~BIT(7);
     SPI1CPND = BIT(16);
     SPI1CON = (rxsel ? BIT(4) : 0) | BIT(1) | BIT(0);
     SPI1DMAADR = DMA_ADR(ptr);
@@ -317,6 +321,7 @@ static void dma_hw_byte(void)
     SPI1CON |= BIT(7);
     dma_done = 0;
     dma_abort = 0;
+    spi_slave_dma_discard_rx();
 }
 
 AT_SPI
@@ -485,6 +490,10 @@ static void on_blk_up(const spi_frame_t *in)
             reply_err(in->seq, e, 2);
             return;
         }
+        if (go_up_on && in->seq == go_up_seq)
+            return;
+        go_up_on = 1;
+        go_up_seq = in->seq;
         dma_id = id;
         dma_len = arm_len;
         dma_crc = arm_crc;
@@ -563,6 +572,10 @@ static void on_blk_dn(const spi_frame_t *in)
             reply_err(in->seq, e, 2);
             return;
         }
+        if (go_dn_on && in->seq == go_dn_seq)
+            return;
+        go_dn_on = 1;
+        go_dn_seq = in->seq;
         dma_id = id;
         dma_len = arm_len;
         dma_seq = in->seq;
@@ -926,6 +939,10 @@ void pt_init(void)
     cs_fired = 0;
     bad_n = 0;
     reset_req = 0;
+    go_up_on = 0;
+    go_up_seq = 0;
+    go_dn_on = 0;
+    go_dn_seq = 0;
 }
 
 static void watch_cs(void)

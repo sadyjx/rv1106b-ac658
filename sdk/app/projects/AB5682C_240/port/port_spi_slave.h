@@ -16,5 +16,7 @@ void spi_slave_log(void);
 
 void spi_slave_reply(u8 cmd, u16 seq, const u8 *data, u16 len);
 void spi_slave_reply_err(u16 seq, const u8 *data, u16 len);
+/* 调用方已经关中断。DMA 回到逐字节时丢掉残留，不计 short。 */
+void spi_slave_dma_discard_rx(void);
 
 #endif
