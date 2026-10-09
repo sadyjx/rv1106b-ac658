@@ -98,6 +98,11 @@ typedef struct {
 } spi_flow_t;
 
 uint16_t spi_crc16(const uint8_t *data, size_t len);
+/* SRAM 版 CRC：固件开机调一次 spi_crc16_sram_init() 按位生成 SRAM 里的表，
+   之后 spi_crc16_sram() 可在中断/关中断区间用（Flash 里的 crc_tab 那边不能读）。
+   结果与 spi_crc16 完全一致（主机单测覆盖）。 */
+void     spi_crc16_sram_init(void);
+uint16_t spi_crc16_sram(uint16_t crc, const uint8_t *data, uint16_t len);
 void     spi_put_be16(uint8_t *p, uint16_t v);
 uint16_t spi_get_be16(const uint8_t *p);
 void     spi_put_be32(uint8_t *p, uint32_t v);

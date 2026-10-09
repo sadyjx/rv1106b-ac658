@@ -2,7 +2,7 @@
 
 # AB5682C SPI 从机协议
 
-RV1106 做主机，AB5682C（本仓库）做 SPI1 从机。一次 CS 拉低是一帧，帧长固定 64 字节。从机在这次事务里移出的是**上一次**准备好的回复。本帧收完后，主循环 `spi_slave_drain()` 才组回复、装进发送缓冲，然后拉高 PHY_INT，给下一次事务用。两帧之间至少留 1 ms，并且要等 PHY_INT 变高再开下一帧。主循环若正卡在串口转发里，PHY_INT 会晚于 1 ms。
+RV1106 做主机，AB5682C（本仓库）做 SPI1 从机。一次 CS 拉低是一帧，帧长固定 64 字节。从机在这次事务里移出的是**上一次**准备好的回复。本帧收完后，从机组回复、装进发送缓冲，然后拉高 PHY_INT，给下一次事务用。两帧之间至少留 1 ms，并且要等 PHY_INT 变高再开下一帧。2026-10-09 起 PING / STATUS / XFER / BLK_UP 这些简单帧和块结果在 CS 上升沿中断的 SRAM 快路里就地装好回复并拉高 PHY_INT（几十微秒量级，不再等主循环）；CTRL / BLK_DN / 坏帧仍由主循环 `spi_slave_drain()` 处理，落在主循环时 PHY_INT 仍可能晚到毫秒级。
 
 `config.h` 里 `SPI_PROTO_MODE`：
 
@@ -40,7 +40,7 @@ CRC-16/CCITT-FALSE：多项式 `0x1021`，初值 `0xFFFF`，输入输出都不�
 
 CS 上升沿是帧边界。收到的字节不是 64，或者魔数 / 版本 / 长度 / CRC 不对：丢掉并计数，**不回** `0xFF`。长度和 CRC 都对才执行命令。回复放进下一次事务的发送缓冲。
 
-中断（`spi_slave_isr`、`spi_cs_rise_isr`、`proto_rx_byte`、`proto_commit`）只做三件事：读 `SPI1BUF`、把字节放进 RAM 里的双缓冲、按下标把预先装好的 `tx[]` 写入 `SPI1BUF`。这些函数在 `.com_text.isr`（片内 RAM）。组帧、CRC、命令和 MQTT 不在中断里跑。主循环看到「一帧已收完」再处理，处理完拉 PHY_INT。
+中断（`spi_slave_isr`、`spi_cs_rise_isr`、`proto_rx_byte`、`proto_commit`）的基本活还是三件：读 `SPI1BUF`、把字节放进 RAM 里的双缓冲、按下标把预先装好的 `tx[]` 写入 `SPI1BUF`。这些函数在 `.com_text.isr`（片内 RAM）。2026-10-09 起 `spi_cs_rise_isr` 里多了一段 CS 上升沿快路 `proto_fast_try`：帧校验（含 CRC，表在 SRAM）、PING / STATUS / XFER / BLK_UP 的执行与回复装帧、块结果装帧（`pt_fast_finish`）都在这段 SRAM 快路里做完并拉高 PHY_INT，主机不用再等主循环毫秒级轮询。`co_tick_get`（Flash 库函数）不进快路，STATUS 的开机时长和 DMA 超时起点用主循环每轮刷新的 `pt_tick_ms` 影子。CTRL / BLK_DN / 坏帧留给主循环照原路处理；主循环 `handshake`/`baud_job` 折叠 rx 流的窗口里快路主动让路（`flow_busy`），此时同样走主循环慢路。MQTT 仍然只跑在主循环。
 
 以前组帧函数 `proto_svc()` / `proto_finish()` 放在 Flash，中断一调用就停机：串口先打出 `ERROR ======> IRQ in Flash`，然后 `<<< Halt >>>: 8001`，看门狗复位。预先装进 `SPI1BUF` 的 `A5` 能移出来，所以主机会看到一拍 `A5` 加 63 个 `00`，随后没有 `[SPI]` 日志。`SPI_PROTO_MODE 0` 的回显能通，是因为那条中断路径被链接进了 `.com_text.isr`，没有再去取 Flash 上的指令。
 

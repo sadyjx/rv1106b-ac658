@@ -2,17 +2,30 @@
 
 #include <string.h>
 
+/* CS 上升沿中断里的快路回复要调这些小函数。固件（riscv）里把它们放进 SRAM
+   （.com_text.spi，关中断区间不能碰 Flash）；主机单测不带段属性，行为不变。
+   noinline：防止被 Flash 调用方内联只是顺手，真正要防的是快路经由它们
+   再叫到 Flash。 */
+#if defined(__riscv)
+#define SPI_SRAM_FN     __attribute__((section(".com_text.spi"), noinline))
+#else
+#define SPI_SRAM_FN
+#endif
+
+SPI_SRAM_FN
 void spi_put_be16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)(v >> 8);
     p[1] = (uint8_t)(v & 0xFF);
 }
 
+SPI_SRAM_FN
 uint16_t spi_get_be16(const uint8_t *p)
 {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
 
+SPI_SRAM_FN
 void spi_put_be32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)(v >> 24);
@@ -72,6 +85,33 @@ uint16_t spi_crc16(const uint8_t *data, size_t len)
 
     for (i = 0; i < len; i++)
         crc = (uint16_t)((crc << 8) ^ crc_tab[((crc >> 8) ^ data[i]) & 0xFF]);
+    return crc;
+}
+
+/* SRAM 里的 CRC 表：中断/关中断区间不能读 Flash rodata，所以表必须落在 SRAM。
+   bss 不占 Flash，开机由 spi_crc16_sram_init() 按位生成，结果与 crc_tab 一致。 */
+static uint16_t crc_tab_s[256];
+
+void spi_crc16_sram_init(void)
+{
+    uint16_t i;
+    int j;
+
+    for (i = 0; i < 256; i++) {
+        uint16_t c = (uint16_t)(i << 8);
+        for (j = 0; j < 8; j++)
+            c = (c & 0x8000) ? (uint16_t)((c << 1) ^ 0x1021) : (uint16_t)(c << 1);
+        crc_tab_s[i] = c;
+    }
+}
+
+SPI_SRAM_FN
+uint16_t spi_crc16_sram(uint16_t crc, const uint8_t *data, uint16_t len)
+{
+    uint16_t i;
+
+    for (i = 0; i < len; i++)
+        crc = (uint16_t)((crc << 8) ^ crc_tab_s[((crc >> 8) ^ data[i]) & 0xFF]);
     return crc;
 }
 
@@ -139,6 +179,7 @@ void spi_flow_init(spi_flow_t *f)
         memset(f, 0, sizeof(*f));
 }
 
+SPI_SRAM_FN
 int spi_flow_tx_plan(const spi_flow_t *f, uint16_t tx_off, uint16_t len,
                      uint16_t space, uint16_t *skip, uint16_t *take, int *is_short)
 {
@@ -170,12 +211,14 @@ int spi_flow_tx_plan(const spi_flow_t *f, uint16_t tx_off, uint16_t len,
     return 0;
 }
 
+SPI_SRAM_FN
 void spi_flow_tx_commit(spi_flow_t *f, uint16_t n)
 {
     if (f)
         f->tx_expect = (uint16_t)(f->tx_expect + n);
 }
 
+SPI_SRAM_FN
 int spi_flow_rx_ack(spi_flow_t *f, uint16_t rx_ack, int *rewind)
 {
     if (!f || !rewind)
@@ -199,6 +242,7 @@ void spi_flow_rx_restart(spi_flow_t *f, uint16_t at)
         f->rx_next = at;
 }
 
+SPI_SRAM_FN
 void spi_flow_rx_emit(spi_flow_t *f, uint16_t n, int note)
 {
     uint16_t end;
@@ -221,6 +265,7 @@ void spi_flow_rx_produce(spi_flow_t *f, uint16_t n)
         f->rx_end = (uint16_t)(f->rx_end + n);
 }
 
+SPI_SRAM_FN
 uint16_t spi_flow_rx_unsent(const spi_flow_t *f)
 {
     if (!f)
@@ -228,6 +273,7 @@ uint16_t spi_flow_rx_unsent(const spi_flow_t *f)
     return (uint16_t)(f->rx_end - f->rx_next);
 }
 
+SPI_SRAM_FN
 uint16_t spi_flow_rx_used(const spi_flow_t *f)
 {
     if (!f)
@@ -235,6 +281,7 @@ uint16_t spi_flow_rx_used(const spi_flow_t *f)
     return (uint16_t)(f->rx_end - f->rx_base);
 }
 
+SPI_SRAM_FN
 int spi_xfer_parse(const uint8_t *data, uint16_t len,
                    uint16_t *tx_off, uint16_t *rx_ack,
                    const uint8_t **payload, uint16_t *payload_len,

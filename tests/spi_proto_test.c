@@ -23,6 +23,20 @@ static void test_crc_and_frame(void)
     uint8_t raw[SPI_FRAME_SIZE];
 
     expect(spi_crc16(text, sizeof text) == 0x29B1, "crc");
+    /* SRAM 版表按位生成，结果必须与 Flash 版完全一致，且支持分段续算。 */
+    spi_crc16_sram_init();
+    expect(spi_crc16_sram(0xFFFF, text, sizeof text) == 0x29B1, "sram crc vector");
+    expect(spi_crc16_sram(0xFFFF, text, sizeof text) == spi_crc16(text, sizeof text),
+           "sram crc matches flash crc");
+    memset(raw, 0xAB, sizeof raw);
+    expect(spi_crc16_sram(0xFFFF, raw, sizeof raw) == spi_crc16(raw, sizeof raw),
+           "sram crc 64 bytes");
+    {
+        uint16_t whole = spi_crc16_sram(0xFFFF, raw, sizeof raw);
+        uint16_t split = spi_crc16_sram(0xFFFF, raw, 32);
+        split = spi_crc16_sram(split, raw + 32, (uint16_t)(sizeof raw - 32));
+        expect(whole == split, "sram crc incremental");
+    }
     memset(&frame, 0, sizeof frame);
     frame.version = SPI_VERSION;
     frame.cmd = SPI_CMD_PING;

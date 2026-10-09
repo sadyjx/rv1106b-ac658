@@ -1,5 +1,6 @@
 # 只忽略仓库根下的本机目录。sdk/app/tools 是源码，不能用无斜杠的 tools/。
 /.wine/
+/.wine-dl/
 /tools/
 
 # 原始资料压缩包和手册

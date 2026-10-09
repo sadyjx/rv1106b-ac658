@@ -335,6 +335,9 @@ static volatile u16 rx_n;
 static volatile u8  rx_ready;
 static volatile u8  rx_ready_idx;
 static volatile u16 rx_ready_n;
+/* 主循环 peek 到 release 之间置 1：CS 中断的快路看到它就跳过，免得同一帧被
+   中断处理一遍、主循环再处理一遍。 */
+static volatile u8  rx_claimed;
 static volatile u8  tx_pos;
 static volatile u8  tx_cmd;
 static volatile u8  cs_irq_ok;
@@ -449,6 +452,9 @@ static void crit_drop(void)
     GLOBAL_INT_RESTORE();
 }
 
+/* idem 表现在中断（CS 快路 / FIQ 块结果）和主循环都会读写，进出都关中断并关
+   SPI 字节中断（FIQ 不受 PICCON bit0 管，得靠 bit7 挡住）。 */
+AT_SPI
 static int idem_slot(u8 cmd)
 {
     if (cmd == SPI_CMD_XFER)
@@ -462,24 +468,42 @@ static int idem_slot(u8 cmd)
     return -1;
 }
 
+AT_SPI
 static void idem_save(u8 cmd, u16 seq, const u8 *encoded)
 {
-    int slot = idem_slot(cmd);
-    if (slot < 0)
-        return;
-    memcpy(idem_rep[slot], encoded, SPI_FRAME_SIZE);
-    idem_cmd[slot] = cmd;
-    idem_seq[slot] = seq;
-    idem_on[slot] = 1;
+    int slot;
+    u32 spi_ie;
+
+    GLOBAL_INT_DISABLE();
+    spi_ie = spi_byte_irq_mask();
+    slot = idem_slot(cmd);
+    if (slot >= 0) {
+        memcpy(idem_rep[slot], encoded, SPI_FRAME_SIZE);
+        idem_cmd[slot] = cmd;
+        idem_seq[slot] = seq;
+        idem_on[slot] = 1;
+    }
+    spi_byte_irq_unmask(spi_ie);
+    GLOBAL_INT_RESTORE();
 }
 
+AT_SPI
 static u8 idem_replay(u8 cmd, u16 seq)
 {
-    int slot = idem_slot(cmd);
-    if (slot < 0 || !idem_on[slot] || idem_cmd[slot] != cmd || idem_seq[slot] != seq)
-        return 0;
-    crit_tx_install(idem_rep[slot], idem_rep[slot][3]);
-    return 1;
+    int slot;
+    u32 spi_ie;
+    u8 hit = 0;
+
+    GLOBAL_INT_DISABLE();
+    spi_ie = spi_byte_irq_mask();
+    slot = idem_slot(cmd);
+    if (slot >= 0 && idem_on[slot] && idem_cmd[slot] == cmd && idem_seq[slot] == seq) {
+        crit_tx_install(idem_rep[slot], idem_rep[slot][3]);
+        hit = 1;
+    }
+    spi_byte_irq_unmask(spi_ie);
+    GLOBAL_INT_RESTORE();
+    return hit;
 }
 
 static void proto_load(const spi_frame_t *f)
@@ -501,13 +525,17 @@ static void proto_load(const spi_frame_t *f)
     crit_tx_install(tmp, cmd);
 }
 
+/* 中断快路也会打日志标记，五个字段要么全旧要么全新，关中断保一拍。 */
+AT_SPI
 static void proto_mark(u8 cmd, u16 seq, u16 len, u8 err)
 {
+    GLOBAL_INT_DISABLE();
     log_cmd = cmd;
     log_seq = seq;
     log_len = len;
     log_err = err;
     log_pend = 1;
+    GLOBAL_INT_RESTORE();
 }
 
 static void proto_ok(u8 cmd, u16 seq, const u8 *data, u16 len)
@@ -585,6 +613,61 @@ static void proto_put_be16(u8 *p, u32 v)
         v = 0xFFFF;
     p[0] = (u8)(v >> 8);
     p[1] = (u8)v;
+}
+
+/*--------------------- CS 上升沿快路回复 ---------------------
+   以下整段只在 SRAM 里跑（关中断区间不碰 Flash）。快路在 CS 中断里对简单帧
+   直接装好回复并拉高 PHY_INT，把"CS 上升 -> 主机看到 INT"从主循环轮询的
+   毫秒级压到几十微秒。回不了的帧（CTRL/BLK_DN/坏帧）留给主循环原路处理。 */
+
+/* 快路组帧缓冲。只在 CS/FIQ 中断里用，主循环不碰，不用栈（IRQ 栈只有 1K）。 */
+static u8 fs_buf[SPI_FRAME_SIZE];
+
+AT_SPI
+static void fs_encode(u8 wire_cmd, u16 seq, const u8 *data, u16 len)
+{
+    u16 crc;
+
+    memset(fs_buf, 0, SPI_FRAME_SIZE);
+    fs_buf[0] = SPI_MAGIC0;
+    fs_buf[1] = SPI_MAGIC1;
+    fs_buf[2] = SPI_VERSION;
+    fs_buf[3] = wire_cmd;
+    fs_buf[4] = (u8)(seq >> 8);
+    fs_buf[5] = (u8)seq;
+    fs_buf[6] = (u8)(len >> 8);
+    fs_buf[7] = (u8)len;
+    if (len && data)
+        memcpy(fs_buf + SPI_HEADER_SIZE, data, len);
+    crc = spi_crc16_sram(0xFFFF, fs_buf, (u16)(SPI_FRAME_SIZE - 2));
+    fs_buf[SPI_FRAME_SIZE - 2] = (u8)(crc >> 8);
+    fs_buf[SPI_FRAME_SIZE - 1] = (u8)crc;
+}
+
+/* 对应主循环 proto_ok / 派发的 reply_err：组帧、按 req_cmd 记幂等、打日志标记、
+   装 MISO 并按需拉 PHY_INT。 */
+AT_SPI
+void spi_fs_reply(u8 req_cmd, u8 wire_cmd, u16 seq, const u8 *data, u16 len)
+{
+    if (len > SPI_PAYLOAD_MAX)
+        len = SPI_PAYLOAD_MAX;
+    fs_encode(wire_cmd, seq, data, len);
+    idem_save(req_cmd, seq, fs_buf);
+    proto_mark(wire_cmd, seq, len,
+               (u8)((wire_cmd == SPI_CMD_ERR && len) ? data[0] : 0));
+    crit_tx_install(fs_buf, wire_cmd);
+}
+
+/* 对应主循环里 idem_pend==0 的 reply_err（如块中止）：不记幂等。 */
+AT_SPI
+void spi_fs_reply_plain(u8 wire_cmd, u16 seq, const u8 *data, u16 len)
+{
+    if (len > SPI_PAYLOAD_MAX)
+        len = SPI_PAYLOAD_MAX;
+    fs_encode(wire_cmd, seq, data, len);
+    proto_mark(wire_cmd, seq, len,
+               (u8)((wire_cmd == SPI_CMD_ERR && len) ? data[0] : 0));
+    crit_tx_install(fs_buf, wire_cmd);
 }
 
 /* v1 命令已删除，见 port_pt.c */
@@ -718,6 +801,7 @@ void spi_slave_hw_reset(void)
     SPI1CON = BIT(4) | BIT(1) | BIT(0);
     rx_n = 0;
     rx_ready = 0;
+    rx_claimed = 0;
     rx_discard = 0;
     rx_lost = 0;
     spi_slave_preload_fallback();
@@ -772,6 +856,53 @@ static void img_isr_pend(void)
     }
 }
 
+/* CS 上升收满一帧后先试快路：帧校验（含 CRC）在 SRAM 里做，简单帧直接装好
+   回复并拉高 PHY_INT。返回 0 的帧（CTRL/BLK_DN/坏帧/主循环已领走）留给
+   spi_slave_drain() 照原路处理，INT 语义不变：只有合法回复装好才拉高。 */
+AT(.com_text.isr)
+static void proto_fast_try(void)
+{
+    const u8 *frm;
+    u16 n;
+    u16 len;
+    u16 seq;
+    u16 crc;
+    u8  cmd;
+
+    if (!rx_ready || rx_claimed)
+        return;
+    n = rx_ready_n;
+    if (n != SPI_FRAME_SIZE)
+        return;
+    frm = rx_q[rx_ready_idx];
+    if (frm[0] != SPI_MAGIC0 || frm[1] != SPI_MAGIC1 || frm[2] != SPI_VERSION)
+        return;
+    len = (u16)(((u16)frm[6] << 8) | frm[7]);
+    if (len > SPI_PAYLOAD_MAX)
+        return;
+    crc = spi_crc16_sram(0xFFFF, frm, (u16)(SPI_FRAME_SIZE - 2));
+    if (crc != (u16)(((u16)frm[SPI_FRAME_SIZE - 2] << 8) | frm[SPI_FRAME_SIZE - 1]))
+        return;
+    seq = (u16)(((u16)frm[4] << 8) | frm[5]);
+    cmd = frm[3];
+    /* 重发的 XFER/BLK_UP 直接回放上次回复，不重复执行。CTRL/BLK_DN 不走快路，
+       它们的幂等回放在主循环 proto_on_frame 里，结果一样。 */
+    if ((cmd == SPI_CMD_XFER || cmd == SPI_CMD_BLK_UP) && idem_replay(cmd, seq)) {
+        rx_ready = 0;
+        return;
+    }
+    if (cmd == SPI_CMD_PING) {
+        spi_fs_reply(SPI_CMD_PING, (u8)(SPI_CMD_PING | SPI_CMD_RSP), seq, 0, 0);
+        pt_note_decode_ok();
+        rx_ready = 0;
+        return;
+    }
+    if (pt_fast_frame(cmd, seq, frm + SPI_HEADER_SIZE, len)) {
+        pt_note_decode_ok();
+        rx_ready = 0;
+    }
+}
+
 AT(.com_text.isr)
 static void spi_cs_rise_isr(void)
 {
@@ -780,7 +911,12 @@ static void spi_cs_rise_isr(void)
     GLOBAL_INT_DISABLE();
     spi_ie = spi_byte_irq_mask();
     if (pt_dma_active()) {
-        pt_dma_on_cs(SPI_CS_IS_HIGH() ? 1 : 0, 1);
+        u8 hi = SPI_CS_IS_HIGH() ? 1 : 0;
+        u8 ex = pt_dma_on_cs(hi, 1);
+        /* 块结束（先下降再上升）就在这里收尾装结果，不等主循环。 */
+        if (hi && ex) {
+            pt_fast_finish(ex);
+        }
         spi_byte_irq_unmask(spi_ie);
         GLOBAL_INT_RESTORE();
         return;
@@ -795,8 +931,10 @@ static void spi_cs_rise_isr(void)
     }
     if (SPI1CON & BIT(16))
         proto_rx_byte();
-    if (SPI_CS_IS_HIGH())
+    if (SPI_CS_IS_HIGH()) {
         proto_commit();
+        proto_fast_try();
+    }
     spi_byte_irq_unmask(spi_ie);
     GLOBAL_INT_RESTORE();
 }
@@ -808,8 +946,15 @@ void spi_slave_isr(void)
 
     spi_ie = spi_byte_irq_mask();
     if (pt_dma_active()) {
+        u8 ex;
+
         GLOBAL_INT_DISABLE();
-        pt_dma_on_cs(SPI_CS_IS_HIGH() ? 1 : 0, 0);
+        ex = pt_dma_on_cs(SPI_CS_IS_HIGH() ? 1 : 0, 0);
+        /* DMA 完成pending 落在 CS 上升之后时，CS 中断里 dma_on 已清、
+           走不到快路，在这里把块结果装掉。 */
+        if (ex) {
+            pt_fast_finish(ex);
+        }
         GLOBAL_INT_RESTORE();
         spi_byte_irq_unmask(spi_ie);
         return;
@@ -854,9 +999,11 @@ void spi_slave_init(void)
     SPI1CON = BIT(4) | BIT(1) | BIT(0);
 
     pt_init();
+    spi_crc16_sram_init();
     rx_n = 0;
     rx_fill = 0;
     rx_ready = 0;
+    rx_claimed = 0;
     rx_ready_idx = 0;
     rx_ready_n = 0;
     tx_cmd = 0;
@@ -893,10 +1040,12 @@ AT_SPI
 static u8 crit_peek_rx(u8 *idx, u16 *n_out)
 {
     GLOBAL_INT_DISABLE();
-    if (!rx_ready) {
+    if (!rx_ready || rx_claimed) {
         GLOBAL_INT_RESTORE();
         return 0;
     }
+    /* 领到 release 之前中断快路不得碰这一帧。 */
+    rx_claimed = 1;
     *idx = rx_ready_idx;
     *n_out = rx_ready_n;
     GLOBAL_INT_RESTORE();
@@ -908,6 +1057,7 @@ static void crit_release_rx(void)
 {
     GLOBAL_INT_DISABLE();
     rx_ready = 0;
+    rx_claimed = 0;
     GLOBAL_INT_RESTORE();
 }
 
