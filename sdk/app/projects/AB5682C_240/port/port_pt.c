@@ -559,7 +559,10 @@ static void on_blk_up(const spi_frame_t *in)
         return;
     }
     if (dma_on) {
-        err_code(in->seq, SPI_ERR_BUSY);
+        u8 e[3];
+        e[0] = SPI_ERR_BUSY;
+        spi_put_be16(e + 1, tx_free());
+        reply_err(in->seq, e, 3);
         return;
     }
     space = tx_free();
