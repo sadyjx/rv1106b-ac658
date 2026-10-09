@@ -297,8 +297,11 @@ $(BINDIR)/app.dcf: $(BINDIR)/app.bin $(BINDIR)/appxm.o
 $(BINDIR)/app.bin: $(BINDIR)/app.rv32
 	cd $(BINDIR) && $(OBJCOPY) -O binary app.rv32 app.bin
 
+# GUI_EN=0 时把库里的 gui_frame_draw 指到空函数，避免它写 .disp.graphic。
+GUI_WRAP := $(if $(shell grep -E '^\#define[[:space:]]+GUI_EN[[:space:]]+0' config.h),--wrap=gui_frame_draw,)
+
 $(BINDIR)/app.rv32: $(OBJS) $(OBJDIR)/ram.o
-	$(LD) -T $(OBJDIR)/ram.o --gc-sections -Map $(BINDIR)/map.txt $(OBJS) $(LIBS) -o $@
+	$(LD) -T $(OBJDIR)/ram.o --gc-sections $(GUI_WRAP) -Map $(BINDIR)/map.txt $(OBJS) $(LIBS) -o $@
 
 $(OBJDIR)/ram.o: ram.ld | $(PREBUILD_STAMP)
 	mkdir -p $(dir $@)

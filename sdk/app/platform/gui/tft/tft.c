@@ -8,13 +8,19 @@
 #define TRACE(...)
 #endif
 
+#ifndef GUI_EN
+#define GUI_EN                          1
+#endif
 
 AT(.com_text.tft_spi)
 void tft_write_start()
 {
+#if GUI_EN
     TFT_SPI_CS_EN();
+#endif
 }
 
+#if GUI_EN
 AT(.com_text.tft_spi)
 static void tft_te_refresh(void)
 {
@@ -24,16 +30,26 @@ static void tft_te_refresh(void)
     compo_cb.rtc_update = true;
     os_gui_draw();
 }
+#endif
 
 AT(.com_text.tft_spi)
 void tft_bglight_en(void)
 {
+#if GUI_EN
     LCD_BL_EN();            //LCD BL(开背光)
+#endif
 }
 
 AT(.com_text.tft_spi)
 void tft_te_isr(void)
 {
+#if !GUI_EN
+    /* tft_init 不注册本中断。若引脚仍触发，只清标志，不画、不写 .disp。 */
+    if (WKUPEDG & BIT(16+PORT_TFT_INT_VECTOR)) {
+        WKUPCPND = BIT(16+PORT_TFT_INT_VECTOR);
+    }
+    return;
+#else
     if (WKUPEDG & BIT(16+PORT_TFT_INT_VECTOR)) {
         WKUPCPND = BIT(16+PORT_TFT_INT_VECTOR);
 
@@ -67,16 +83,24 @@ void tft_te_isr(void)
             }
         }
     }
+#endif /* GUI_EN */
 }
 
 AT(.com_text.tft_spi)
 void tick_te_isr(void)
 {
+#if !GUI_EN
+    if (TICK1CON & BIT(9)) {
+        TICK1CPND = BIT(9);
+    }
+    return;
+#else
     if (TICK1CON & BIT(9)) {
         TICK1CON &= ~BIT(0);
         TICK1CPND = BIT(9);
         tft_te_refresh();
     }
+#endif /* GUI_EN */
 }
 
 //将TE量化到0~100, 由于TE中断不及时，可能偶尔会超过100
@@ -89,6 +113,9 @@ int tft_te_getnorm(void)
 AT(.com_text.tft_spi)
 void tft_frame_start(void)
 {
+#if !GUI_EN
+    return;
+#else
 #if (GUI_MODE_SELECT == MODE_3WIRE_9BIT_2LINE)
     //3w-9bit 1line mode
     DESPICON = BIT(27) | BIT(18) | BIT(7) | BIT(0);     //[28:27]IN RGB565, [18]3w-9b despi mode enable, [7]IE, [3:2]1bit in, 1bit out, [0]EN
@@ -99,11 +126,15 @@ void tft_frame_start(void)
 #if (GUI_SELECT == GUI_TFT_240_ST7789)
     TFT_SPI_DATA_EN();
 #endif
+#endif /* GUI_EN */
 }
 
 AT(.com_text.tft_spi)
 void tft_frame_end(void)
 {
+#if !GUI_EN
+    return;
+#else
     tft_write_end();
     if (sys_cb.tft_bglight_kick)
     {
@@ -117,6 +148,7 @@ void tft_frame_end(void)
         sys_cb.tft_bglight_last_duty = sys_cb.tft_bglight_duty;
     }
 #endif
+#endif /* GUI_EN */
 }
 
 
@@ -186,6 +218,9 @@ void tft_set_temode(bool mode)
 
 void tft_init(void)
 {
+#if !GUI_EN
+    return;
+#else
     //clk init
     CLKDIVCON2 = (CLKDIVCON2 & ~(BIT(4) * 0xF)) | BIT(4) * 2;   // TFTDE div
     CLKGAT2 |= BIT(4);
@@ -271,6 +306,7 @@ void tft_init(void)
 #if (GUI_SELECT == GUI_OLED_466_ICNA3310B)
     sys_cb.tft_bglight_duty = 0xff;
 #endif
+#endif /* GUI_EN */
 }
 
 void tft_exit(void)

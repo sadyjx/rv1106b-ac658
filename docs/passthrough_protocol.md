@@ -618,7 +618,7 @@ sequenceDiagram
 
 ### 10.2 上行环跨尾，下行环仍按连续截短
 
-- SRAM 在 `.bss` 结束之后只剩主栈（3c2edbe1 那版余量 `0xF64`，约 3.9 KB）。中断栈另有 1 KB，不在这余量里。上行环再加大就会吃掉主栈，所以 16 KB 环放在显示 RAM `.disp`（`0x27000` 起 60 KB）。GUI 中间缓存从 `0x5000` 收到 `0x1000`，腾出这 16 KB。`TFT_EN=0`，不推屏；`os_gui_init` 使用缩小后的 `temp_buf_size`。
+- SRAM 在 `.bss` 结束之后只剩主栈（3c2edbe1 那版余量 `0xF64`，约 3.9 KB）。中断栈另有 1 KB，不在这余量里。上行环再加大就会吃掉主栈，所以 16 KB 环放在显示 RAM `.disp`（`0x27000` 起 60 KB）。`GUI_EN=0`：不调用 `gui_init` / `tft_init`，不注册 TE，`os_gui_draw` 不进镜像。GUI 的 `.disp` 缓冲不分配，这块显示 RAM 只放上行环。
 - SPI1 只有一个 `SPI1DMAADR`，主机在一次 CS 里把整块打完。主循环里再启动第二段 DMA 会丢掉这段空隙里的字节，所以不拆成两次 DMA。DMA 写入 SRAM 中转缓冲（2 KB，和原来的上行环一样大）。CRC 对了才抄进上行环；抄的时候如果越过环尾，先写环尾再写环头。CRC 错、超时、CS 提前抬高、或中途 `FLUSH` 清零，都不推进 `tx_commit` / `tx_expect`。
 - ARM 只看总空闲够不够，不再看环尾还剩多少连续字节。`BUSY` 的 `data[1..2]` 是总空闲。
 - 排空：UART1 没有 TX DMA（DMA 在 HSUART 上，模组接的是 UART1）。主循环每轮直接写 `UART1DATA`。已经有控制帧等着时最多写 256 字节再去组回复；没有帧时一直写，单轮最多约 8 ms。模组未就绪（`modem_state != 3`）不写。

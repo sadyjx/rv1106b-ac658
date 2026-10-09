@@ -572,7 +572,9 @@ void bsp_sys_init(void)
     sco_audio_exit();
 #endif
 
+#if GUI_EN
     gui_init();
+#endif
     lang_select(LANG_ZH);
 
     mic_bias_trim_w4_done();

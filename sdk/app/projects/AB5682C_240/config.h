@@ -59,8 +59,9 @@
  * Module    : GUI相关配置
  *****************************************************************************/
 #define COMPO_BUF_SIZE                  (1024+512+256)          //组件BUF大小(2个BUF)
-/* 上行环 16KB 放在 .disp 尾部。这里把 GUI 中间缓存从 0x5000 收到 0x1000，
-   腾出同样 16KB。os_gui_init 用 temp_buf_size，TFT_EN=0 不推屏。 */
+/* 业务不接屏幕。0: 不调用 gui_init / tft_init，不注册 TE，
+   os_gui_draw 不进镜像，.disp 只放上行环。 */
+#define GUI_EN                          0
 #define GUI_MAXSIZE_TEMPBUF             0x1000
 #define TFT_TE_CYCLE                    16.67                   //TE周期时间 (ms)
 #define TFT_TE_CYCLE_DELAY              (TFT_TE_CYCLE / 3)

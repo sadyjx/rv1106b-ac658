@@ -8,6 +8,12 @@
 #define TRACE(...)
 #endif
 
+#ifndef GUI_EN
+#define GUI_EN                          1
+#endif
+
+#if GUI_EN
+
 //推屏缓存大小(双份)
 #define GUI_LINES_BUF_SIZE              (GUI_SCREEN_WIDTH * GUI_LINES_CNT * 2 * 2)
 
@@ -134,4 +140,39 @@ void gui_halt(u32 halt_no)
         tft_spi_send(gui_lines_buf, GUI_SCREEN_WIDTH * 2);
     }
     tft_frame_end();
+}
+
+#else   /* GUI_EN == 0：不分配 .disp 缓冲，也不推屏 */
+
+void gui_init(void) {}
+void gui_sleep(void) {}
+void gui_wakeup(void) {}
+
+/* halt() 在关中断之后调用，必须留在 SRAM，且不能再去写 .disp。 */
+AT(.com_text.hwio)
+void gui_halt(u32 halt_no)
+{
+    (void)halt_no;
+}
+
+#endif  /* GUI_EN */
+
+#if !GUI_EN
+/* 库里的 GUI 线程会调这个。换成空函数后，原函数和 .disp.graphic 会被 gc 丢掉。 */
+AT(.com_text.gui)
+void __wrap_gui_frame_draw(void)
+{
+}
+#endif
+
+AT(.com_text.gui)
+bool gui_get_auto_power_en(void)
+{
+    return GUI_AUTO_POWER_EN;
+}
+
+AT(.com_text.gui)
+bool gui_get_flash_external_reuse_tft_en(void)
+{
+    return FLASH_EXTERNAL_REUSE_TFT_EN;
 }

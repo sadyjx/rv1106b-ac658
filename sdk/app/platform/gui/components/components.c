@@ -8,8 +8,17 @@
 #define TRACE(...)
 #endif
 
+#ifndef GUI_EN
+#define GUI_EN                          1
+#endif
+
+#if GUI_EN
 compo_cb_t compo_cb AT(.disp.compo);
 static u8 compos_buf[COMPO_BUF_SIZE] AT(.disp.buf);              //Components Buf
+#else
+/* 表盘代码还会读 compo_cb。不放 .disp，避免和上行环叠在一起。 */
+compo_cb_t compo_cb;
+#endif
 
 //获取组件结构体Size
 static int compo_get_size(int type)
@@ -291,8 +300,10 @@ compo_form_t *compo_pool_get_bottom(void)
 void compos_init(void)
 {
     memset(&compo_cb, 0, sizeof(compo_cb));
+#if GUI_EN
     compo_cb.buf0 = compos_buf;
     compo_cb.buf0_size = COMPO_BUF_SIZE / 2;
     compo_cb.buf1 = compos_buf + COMPO_BUF_SIZE / 2;
     compo_cb.buf1_size = COMPO_BUF_SIZE / 2;
+#endif
 }
