@@ -531,7 +531,7 @@ sequenceDiagram
 | 5 | CLEAR | — | — | 清粘滞位（`RX_OVF`、`UART_ERR`）和 STATUS 里的所有计数 |
 | 6 | MCU_RESET | `[1]=0xA5` `[2]=0x5A` | `[0]=6` `[1]=0` | 看门狗软复位 **658 自己**，不是模组。魔数不对回 `0xFF PARAM`，长度不够回 `BAD_LEN`。回复先装进 MISO，下一轮 `pt_poll()` 执行 `WDT_RST()`，主机通常来不及读到 `0x93`。重启后重走握手，`MODEM_READY=0` |
 
-**DMA 自恢复**：500 ms 超时必退出逐字节，完成标志只处理一次。块的 CS 一抬高就停 `SPI1DMACNT`、回到逐字节，MISO 先预装一帧 `BAD_FRAME`，`PHY_INT` 保持低；主循环算完 CRC 或确认中止后才换成真正的回复并拉高 `PHY_INT`。块传输过程中 `PHY_INT` 在第一拍 DMA 时钟后拉低，避免下一次 `--wait-int` 把“DMA 已武装”当成“控制帧已就绪”。CS 持续低超过 100 ms，或连续 8 帧坏帧，或 CS 空闲超过 20 ms 仍停在 DMA / 字节中断被关，重置 SPI 外设（不复位 MCU、不动模组），`spi_reset` 加一。超时和 CS 提前抬高记 `blk_abort`。
+**DMA 自恢复**：500 ms 超时必退出逐字节，完成标志只处理一次。GO 之后 DMA 已武装时拉高 `PHY_INT`，表示主机可以发块。块结束只认「已经见过本块的 CS 下降，或 `SPI1DMACNT` 已经比写入值小，然后再见到 CS 上升」。GO 之后 CS 本来就是高，这段空闲高电平不算结束，`armed` 保持。GO 后 100 ms 还没开始，或块开始后 CS 持续低超过 100 ms，才中止：写 `SPI1DMACNT=0`、回到逐字节，MISO 预装一帧 `BAD_FRAME`，`PHY_INT` 保持低；主循环算完 CRC 或确认中止后才换成真正的回复并拉高 `PHY_INT`。块的 CS 一下降就把 `PHY_INT` 拉低，避免下一次 `--wait-int` 把“正在传块”当成“控制帧已就绪”。连续 8 帧坏帧，或块已经开始之后 CS 空闲超过 20 ms 仍停在 DMA / 字节中断被关，重置 SPI 外设（不复位 MCU、不动模组），`spi_reset` 加一。还没开始的等待不走这 20 ms 重置。超时和 CS 提前抬高记 `blk_abort`。
 
 **开机握手（保留在 658）**：上电等约 4 s，115200 下发 AT，收到 OK 后发 `AT+IPR=921600` 并切本地 UART；115200 不通则在 921600 下探测；成功后置 `MODEM_READY`。两档都超时则 `modem_state=4`、`MODEM_READY` 保持 0，约 1 s 后再从 115200 自动重试，上行排空仍不启动。IPR 掉电不保存，所以每次上电都要做。这是 658 唯一会看模组应答（只认 `OK`）的地方，握手完成后 658 不再解析任何内容。
 
@@ -755,7 +755,7 @@ sequenceDiagram
 - 上行环形缓冲定为 **16 KB**（显示 RAM），不是草案里的 1 KB，也不是先前实现的 2 KB。SRAM 余量是主栈，放不下 8 KB 以上的环。BLK_UP 仍最多 2047 字节（`SPI1DMACNT`）。ARM 按总空闲接受，跨环尾由 SRAM 中转缓冲在 CRC 通过后拆开写入。`BUSY` 的长度字段是总空闲。
 - 下行重发用草案里的回退 N 帧，窗口 2（`E1`/`E2`）。
 - `CTRL` sub 1 `MODEM_RESET` 固定回 `NOT_SUPPORTED`。模组 RESET_N 不在 CON8。复位 658 用 sub 6 `MCU_RESET`（载荷 `[1]=0xA5` `[2]=0x5A`），或把 PHY_RST 拉低 ≥2 ms（建议 10 ms）后改回输入。实测重启约 106 ms，不是约 2 s。
-- DMA 自恢复：500 ms 超时必退出逐字节；CS 持续低超过 100 ms，或连续 8 帧坏帧，强制回到逐字节。完成标志只处理一次。
+- DMA 自恢复：500 ms 超时必退出逐字节。块结束要先见到本块 CS 下降（或 DMA 计数已消耗）再见到上升；GO 后 100 ms 未开始，或开始后 CS 持续低超过 100 ms，才中止。连续 8 帧坏帧同样强制回到逐字节。完成标志只处理一次。
 - BLK_DN 垫字节由编译开关 `PT_BLK_DN_PAD` 控制，默认 0。改成 1 后突发长度是 `blen+1`，第一个字节是 `0xA5`，主机用 probe 的 `--dn-pad` 丢掉它。
 - XFER 回复在主循环里组，不在 CS 中断里组。中断只收字节和 DMA 完成标志。控制帧字节中断为 FIQ。
 - 坏 CS 不再重装上一份回复，改回 `0xFF` / `BAD_FRAME`（§4.3）。同一 seq 的 XFER、BLK ARM/GO、CTRL 副作用只做一次。DMA 回到逐字节时丢掉 SPI1BUF 残留，不计 short。

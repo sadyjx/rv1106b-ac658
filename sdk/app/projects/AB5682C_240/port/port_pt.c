@@ -15,6 +15,8 @@
 #define PT_HS_RETRY_MS  1000
 #define PT_DMA_MS       500
 #define PT_CS_LOW_MS    100
+/* GO 之后 CS 仍是高。这么久还没见到本块的 CS 下降，才中止。 */
+#define PT_DMA_START_MS 100
 #define PT_SPI_IDLE_MS  20
 #define PT_BAD_MAX      8
 #define PT_HINT_DEF     256
@@ -49,8 +51,12 @@ static u32 boot_at;
 static volatile u8 dma_on;
 static volatile u8 dma_done;
 static volatile u8 dma_abort;
-/* 1：CS 已抬高且 DMA 收完。2：CS 已抬高但没收完。主循环据此出结果。 */
+/* 1：本块开始之后 CS 已抬高且 DMA 收完。2：开始之后 CS 已抬高但没收完，或超时。 */
 static volatile u8 dma_exit;
+/* 已经见过本块 CS 下降，或 SPI1DMACNT 比写入值小。GO 后的空闲高电平不算。 */
+static volatile u8 dma_started;
+static volatile u16 dma_prog;
+static volatile u8 dma_cnt_ok;
 static u8  dma_dir;
 static u8  dma_id;
 static u16 dma_len;
@@ -158,13 +164,28 @@ u8 pt_dma_active(void)
     return dma_on;
 }
 
+/* 踢 DMA 时读回的计数若不等于长度，说明这个寄存器不能用来判断消耗，就不用。 */
+AT_SPI
+static u8 dma_count_moved(void)
+{
+    if (!dma_cnt_ok)
+        return 0;
+    return (u16)SPI1DMACNT != dma_prog;
+}
+
 AT_ISR
-void pt_dma_on_cs(u8 cs_high)
+void pt_dma_on_cs(u8 cs_high, u8 edge)
 {
     if (!dma_on)
         return;
-    /* 块一开始就把 PHY_INT 拉低。主机发完块之后要等它再次拉高，
-       那时候已经回到逐字节并且 MISO 上是一帧完整回复。 */
+    /* GO 之后 CS 本来就是高。没见过本块的下降、计数也没动，就还停在 armed。 */
+    if (!dma_started) {
+        if (edge || !cs_high || dma_count_moved())
+            dma_started = 1;
+    }
+    if (!dma_started)
+        return;
+    /* 块已经开始。PHY_INT 拉低，等真正的回复装好再拉高。 */
     PHY_INT_LOW();
     if (SPI1CON & BIT(16)) {
         SPI1CPND = BIT(16);
@@ -339,12 +360,18 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
     SPI1CON &= ~BIT(7);
     dma_done = 0;
     dma_abort = 0;
+    dma_exit = 0;
+    dma_started = 0;
     dma_on = 1;
     SPI1CPND = BIT(16);
     SPI1CON = (rxsel ? BIT(4) : 0) | BIT(1) | BIT(0);
     SPI1DMAADR = DMA_ADR(ptr);
     SPI1DMACNT = len;
+    dma_prog = len;
+    dma_cnt_ok = ((u16)SPI1DMACNT == len) ? 1 : 0;
+    dma_started = 0;
     SPI1CON |= BIT(7);
+    /* 武装完成，主机可以发块。CS 下降后 pt_dma_on_cs 会把 PHY_INT 拉低。 */
     PHY_INT_HIGH();
     GLOBAL_INT_RESTORE();
 }
@@ -375,35 +402,24 @@ static void dma_stop_byte(void)
     GLOBAL_INT_RESTORE();
 }
 
+/* 总超时仍停在 DMA：收完按成功收尾，没收完按中止。两种都走 dma_hw_byte。 */
 AT_SPI
-static void dma_mark_abort(void)
+static void dma_timeout_exit(void)
 {
     GLOBAL_INT_DISABLE();
-    if (dma_on && !dma_done)
-        dma_abort = 1;
-    GLOBAL_INT_RESTORE();
-}
-
-/* 1：本轮独占收尾，标志已清。2：DMA 还在跑。0：空闲。 */
-AT_SPI
-static u8 dma_take(u8 *done, u8 *ab)
-{
-    u8 on;
-
-    GLOBAL_INT_DISABLE();
-    if (!dma_done && !dma_abort) {
-        on = dma_on;
+    if (!dma_on) {
         GLOBAL_INT_RESTORE();
-        return on ? 2 : 0;
+        return;
     }
-    *done = dma_done;
-    *ab = dma_abort;
+    if (!dma_done)
+        dma_abort = 1;
+    if (!dma_exit)
+        dma_exit = dma_done ? 1 : 2;
     dma_hw_byte();
     GLOBAL_INT_RESTORE();
-    return 1;
 }
 
-/* 不看 SPI 完成位。DMA 中只置中止，空闲则直接重装逐字节。 */
+/* CS 低超时：没收完就中止并 dma_hw_byte。已经收完的留给 CS 上升或总超时。 */
 AT_SPI
 static void dma_force(void)
 {
@@ -411,10 +427,14 @@ static void dma_force(void)
 
     GLOBAL_INT_DISABLE();
     stop = 0;
-    if (dma_on && !dma_done)
+    if (dma_on && !dma_done) {
         dma_abort = 1;
-    else if (!dma_on)
+        if (!dma_exit)
+            dma_exit = 2;
+        dma_hw_byte();
+    } else if (!dma_on) {
         stop = 1;
+    }
     GLOBAL_INT_RESTORE();
     if (stop)
         dma_stop_byte();
@@ -427,6 +447,7 @@ static void spi_recover(void)
     dma_done = 0;
     dma_abort = 0;
     dma_exit = 0;
+    dma_started = 0;
     if (c_spi_reset != 0xFFFF)
         c_spi_reset++;
     spi_slave_hw_reset();
@@ -447,22 +468,53 @@ void pt_dma_note_bad(void)
     GLOBAL_INT_RESTORE();
 }
 
-/* CS 空闲仍停在 DMA，或字节中断被关。正常逐字节不进这里。 */
+/* 块已经开始后 CS 仍空闲停在 DMA，或字节中断被关。
+   GO 后还在等主机拉低 CS 时不重置，那一档由 100 ms 超时走 dma_hw_byte。 */
 AT_SPI
 static void spi_idle_recover(void)
 {
     GLOBAL_INT_DISABLE();
+    if (dma_on && !dma_started) {
+        GLOBAL_INT_RESTORE();
+        return;
+    }
     if (dma_on || !(SPI1CON & BIT(7)))
         spi_recover();
     GLOBAL_INT_RESTORE();
 }
 
+/* 采样 CS。下降只打标记并拉低 PHY_INT；上升只有在已经开始之后才结束 DMA。 */
 AT_SPI
-static void dma_on_cs_high(void)
+static void dma_poll_cs(void)
+{
+    u8 high;
+
+    GLOBAL_INT_DISABLE();
+    if (dma_on) {
+        high = SPI_CS_IS_HIGH() ? 1 : 0;
+        pt_dma_on_cs(high, 0);
+    }
+    GLOBAL_INT_RESTORE();
+}
+
+/* GO 后 100 ms 仍没见到 CS 下降、计数也没动：完整退出，主循环再记 blk_abort。 */
+AT_SPI
+static void dma_abort_not_started(void)
 {
     GLOBAL_INT_DISABLE();
-    if (dma_on && SPI_CS_IS_HIGH())
-        pt_dma_on_cs(1);
+    if (!dma_on || dma_started || dma_exit) {
+        GLOBAL_INT_RESTORE();
+        return;
+    }
+    if (!SPI_CS_IS_HIGH() || dma_count_moved()) {
+        pt_dma_on_cs(SPI_CS_IS_HIGH() ? 1 : 0, 0);
+        GLOBAL_INT_RESTORE();
+        return;
+    }
+    dma_abort = 1;
+    if (!dma_exit)
+        dma_exit = 2;
+    dma_hw_byte();
     GLOBAL_INT_RESTORE();
 }
 
@@ -503,9 +555,6 @@ static void finish_abort(void)
 
 static void finish_dma(void)
 {
-    u8 done;
-    u8 ab;
-    u8 rc;
     u8 exit;
     u8 status;
     u16 got;
@@ -516,23 +565,17 @@ static void finish_dma(void)
         return;
     }
     if (exit == 0) {
-        done = 0;
-        ab = 0;
-        rc = dma_take(&done, &ab);
-        if (rc == 0)
+        /* CS 还没按「先下降再上升」结束。没到总超时就继续等，避免提前拆掉 DMA。 */
+        if (!dma_on || (u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
             return;
-        if (rc == 2) {
-            if ((u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
-                return;
-            dma_mark_abort();
-            rc = dma_take(&done, &ab);
-            if (rc != 1)
-                return;
-        }
-        if (ab && !done) {
+        dma_timeout_exit();
+        exit = dma_take_exit();
+        if (exit == 2) {
             finish_abort();
             return;
         }
+        if (exit != 1)
+            return;
     }
     if (dma_dir == 1) {
         /* FLUSH 把环清掉之后，这块不能再提交，否则偏移和指针会错开。 */
@@ -1107,6 +1150,9 @@ void pt_init(void)
     ring_gen = 0;
     dma_gen = 0;
     dma_exit = 0;
+    dma_started = 0;
+    dma_prog = 0;
+    dma_cnt_ok = 0;
     c_spi_reset = 0;
     c_blk_abort = 0;
 }
@@ -1150,7 +1196,9 @@ void pt_poll(void)
     u32 now;
 
     watch_cs();
-    dma_on_cs_high();
+    dma_poll_cs();
+    if (dma_on && !dma_started && (u32)(co_tick_get() - dma_t0) >= PT_DMA_START_MS)
+        dma_abort_not_started();
     finish_dma();
     now = co_tick_get();
     if (!SPI_CS_IS_HIGH()) {
@@ -1169,7 +1217,8 @@ void pt_poll(void)
     else
         handshake();
     uart_tx();
-    if (!dma_on && pt_want_int())
+    /* dma_exit 还没被主循环收走时，MISO 上仍是预装的 BAD_FRAME，不能提前拉高。 */
+    if (!dma_on && !dma_exit && pt_want_int())
         PHY_INT_HIGH();
     if (reset_req) {
         WDT_RST();

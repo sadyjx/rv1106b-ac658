@@ -20,7 +20,9 @@ void pt_on_frame(const spi_frame_t *in);
 
 void pt_uart_rx(const u8 *buf, u16 len);
 u8   pt_dma_active(void);
-void pt_dma_on_cs(u8 cs_high);
+/* cs_high 是当前电平。edge=1 表示 CS 上升沿，本块的 CS 已经低过。
+   只有见过下降（或 DMA 计数已消耗）之后的上升才结束这一块。 */
+void pt_dma_on_cs(u8 cs_high, u8 edge);
 u8   pt_want_int(void);
 void pt_dma_note_bad(void);
 

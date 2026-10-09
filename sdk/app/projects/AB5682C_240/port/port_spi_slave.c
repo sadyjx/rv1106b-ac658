@@ -780,7 +780,7 @@ static void spi_cs_rise_isr(void)
     GLOBAL_INT_DISABLE();
     spi_ie = spi_byte_irq_mask();
     if (pt_dma_active()) {
-        pt_dma_on_cs(SPI_CS_IS_HIGH() ? 1 : 0);
+        pt_dma_on_cs(SPI_CS_IS_HIGH() ? 1 : 0, 1);
         spi_byte_irq_unmask(spi_ie);
         GLOBAL_INT_RESTORE();
         return;
@@ -809,7 +809,7 @@ void spi_slave_isr(void)
     spi_ie = spi_byte_irq_mask();
     if (pt_dma_active()) {
         GLOBAL_INT_DISABLE();
-        pt_dma_on_cs(SPI_CS_IS_HIGH() ? 1 : 0);
+        pt_dma_on_cs(SPI_CS_IS_HIGH() ? 1 : 0, 0);
         GLOBAL_INT_RESTORE();
         spi_byte_irq_unmask(spi_ie);
         return;
