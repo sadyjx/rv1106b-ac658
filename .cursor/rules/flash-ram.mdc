@@ -13,3 +13,4 @@ alwaysApply: false
 - 临界区只写共享变量和 SFR。`printf`、解析、长拷贝放在开中断之后。`memcpy` 在 ROM，可以在临界区里用。
 - 中断/临界区用到的字符串和常量表用 `AT(.com_rodata.xxx)` 或 `AT(.srodata)`。普通 `.rodata` 在 Flash。
 - 改完跑 `make check`。port 或 `main.c` 里违规会让链接检查失败。
+- 多语句宏（`WDT_RST()`、`WDT_RST_DELAY()`）调用必须加花括号。`if (cond) WDT_RST();` 会让 `while (1)` 逃出 `if`。不要改 SDK 的 `macro.h`。

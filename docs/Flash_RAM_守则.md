@@ -29,6 +29,7 @@ cache line 按 128 字节对齐理解：函数入口把当前这一行填进缓�
 4. **中断和临界区里用到的常量、查表、字符串也不能从 Flash 取。** 普通 `const` / 字符串进 `.rodata`，链接脚本把 `*(.rodata*)` 放在 Flash。要进 SRAM 就标 `AT(.com_rodata.xxx)` 或 `AT(.srodata)`。`.comm` 收集的是 `*(.com_text*)`、`*(.com_rodata*)`、`*(.srodata*)`，另外还有 `bsp_halt.o` / `debug.o` / `gui.o` 等少数 `.rodata`。`AT(.text.xxx)` 和普通 `.rodata` 都在 Flash。
 5. **库函数先看落点再调用。** `memcpy` / `memset` / `memcmp` 在 ROM `0x84000` 附近，临界区里可以调用。`printf` / `my_printf` 也在这块 ROM，但它慢，而且格式串如果在 Flash，取格式串本身有风险；中断和临界区里不要 `printf`。`__riscv_save_*` / `__riscv_restore_*` 是编译器插在 ROM 里的现场保存，可以有。
 6. **Flash 擦写。** 本仓库 port 不直接擦写程序 Flash。SDK 的 `os_spiflash_program` / `spiflash_program` 在擦写时，取指缓存不能再去读同一片 Flash。`bsp_uart.h` 要求 UART 接收回调放在 `.com_text.uart`，就是为了擦写期间中断还能跑。擦写路径沿用 SDK 已放进 SRAM/ROM 的函数，不要在 port 里新写一段跑在 `.text` 里的擦除循环。
+7. **多语句宏调用必须加花括号。** `WDT_RST()` / `WDT_RST_DELAY()` 在 `macro.h` 里是两条语句，没有用 `do { } while (0)` 包住。写成 `if (cond) WDT_RST();` 时，只有第一条赋值进 `if`，后面的 `while (1)` 永远执行。2026-10-09 因此开机后主循环不再打心跳，也不重启。调用这类宏时，`if` / `else` / `for` / `while` 的体一律写成 `{ WDT_RST(); }`。不要改 SDK 的 `macro.h`。
 
 `GLOBAL_INT_DISABLE()` 的定义在 `platform/header/global.h`：保存 `PICCON` 的 bit0，再 `PICCONCLR = BIT(0)`。`PICCONCLR` 的地址是 `0x530`。
 

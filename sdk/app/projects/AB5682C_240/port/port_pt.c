@@ -975,8 +975,9 @@ void pt_poll(void)
     uart_tx();
     if (pt_want_int())
         PHY_INT_HIGH();
-    if (reset_req)
+    if (reset_req) {
         WDT_RST();
+    }
 }
 
 void pt_note_decode(int dec)
