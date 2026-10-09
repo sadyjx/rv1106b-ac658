@@ -20,7 +20,9 @@
     #define GUI_WGT_BUF_SIZE    12288   //widget缓存
 #endif
 
+#ifndef GUI_MAXSIZE_TEMPBUF
 #define GUI_MAXSIZE_TEMPBUF             0x5000                  //中间临时计算缓存14k
+#endif
 #define GUI_MAXSIZE_PARBUF              4096                    //PAR解码缓存
 #define GUI_MAX_FONT_SIZE               128                     //单个字最大尺寸
 #define UNICODE_UNDEFINED               0x20

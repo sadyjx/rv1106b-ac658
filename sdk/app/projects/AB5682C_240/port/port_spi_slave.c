@@ -868,6 +868,11 @@ static void crit_release_rx(void)
     GLOBAL_INT_RESTORE();
 }
 
+u8 spi_slave_frame_pending(void)
+{
+    return rx_ready;
+}
+
 u16 spi_slave_drain(void)
 {
     u8 local[SPI_FRAME_SIZE];

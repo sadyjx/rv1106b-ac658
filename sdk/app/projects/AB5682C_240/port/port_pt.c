@@ -2,19 +2,29 @@
 #include "port_spi_slave.h"
 #include "port_uart1.h"
 
-#define PT_CAP          2048
-#define PT_MASK         (PT_CAP - 1)
+#define PT_RX_CAP       2048
+#define PT_RX_MASK      (PT_RX_CAP - 1)
+/* 上行环 16KB。SRAM 余量是主栈（约 0xF64），再加大 BSS 会吃栈。
+   环放 .disp（显示 RAM，CPU 可读写）。SPI1 只有一个 DMA 地址，
+   主机一次 CS 把整块打完，不能在主循环里再踢第二段 DMA，所以
+   DMA 先写入下面的 SRAM 中转，CRC 通过后才拆进环（可跨尾）。 */
+#define PT_TX_CAP       16384
+#define PT_TX_MASK      (PT_TX_CAP - 1)
+#define PT_TX_BOUNCE    2048
 #define PT_BOOT_MS      4000
 #define PT_DMA_MS       500
 #define PT_CS_LOW_MS    100
 #define PT_BAD_MAX      8
 #define PT_HINT_DEF     256
+#define PT_UART_BUDGET  256
+#define PT_UART_IDLE_MS 8
 
 #define AT_SPI __attribute__((section(".com_text.spi"), noinline))
 #define AT_ISR __attribute__((section(".com_text.isr"), noinline))
 
-static u8  rx_mem[PT_CAP];
-static u8  tx_mem[PT_CAP];
+static u8  rx_mem[PT_RX_CAP];
+static u8  tx_bounce[PT_TX_BOUNCE] __attribute__((aligned(4)));
+static u8  tx_mem[PT_TX_CAP] AT(.pt.txring);
 static volatile u16 rx_w;
 static volatile u16 rx_r;
 static u16 tx_w;
@@ -60,9 +70,12 @@ static u8  go_up_on;
 static u16 go_up_seq;
 static u8  go_dn_on;
 static u16 go_dn_seq;
+static u16 dma_hold;
+static u8  ring_gen;
+static u8  dma_gen;
 
 #if PT_BLK_DN_PAD
-static u8 dn_pad_mem[PT_CAP];
+static u8 dn_pad_mem[PT_RX_CAP];
 #endif
 
 static u16 tx_used(void)
@@ -73,27 +86,33 @@ static u16 tx_used(void)
 static u16 tx_free(void)
 {
     u16 used = tx_used();
-    if (dma_on && dma_dir == 1)
-        used = (u16)(used + dma_len);
-    if (used >= PT_CAP)
+    used = (u16)(used + dma_hold);
+    if (used >= PT_TX_CAP)
         return 0;
-    return (u16)(PT_CAP - used);
-}
-
-static u16 tx_contig(void)
-{
-    u16 free = tx_free();
-    u16 tail = (u16)(PT_CAP - (tx_commit & PT_MASK));
-    return free < tail ? free : tail;
+    return (u16)(PT_TX_CAP - used);
 }
 
 static void tx_put(const u8 *p, u16 n)
 {
     u16 i;
     for (i = 0; i < n; i++)
-        tx_mem[(tx_w + i) & PT_MASK] = p[i];
+        tx_mem[(tx_w + i) & PT_TX_MASK] = p[i];
     tx_w = (u16)(tx_w + n);
     tx_commit = tx_w;
+}
+
+/* CRC 已经通过。按环尾 / 环头两段写入，不碰 tx_commit。 */
+static void tx_copy_wrap(const u8 *p, u16 n)
+{
+    u16 idx = (u16)(tx_commit & PT_TX_MASK);
+    u16 tail = (u16)(PT_TX_CAP - idx);
+
+    if (n <= tail) {
+        memcpy(tx_mem + idx, p, n);
+        return;
+    }
+    memcpy(tx_mem + idx, p, tail);
+    memcpy(tx_mem, p + tail, (size_t)(n - tail));
 }
 
 static void sync_rx_end(void)
@@ -112,13 +131,13 @@ void pt_uart_rx(const u8 *buf, u16 len)
 {
     u16 i;
     for (i = 0; i < len; i++) {
-        if ((u16)(rx_w - rx_r) >= PT_CAP) {
+        if ((u16)(rx_w - rx_r) >= PT_RX_CAP) {
             if (c_rx_drop != 0xFFFF)
                 c_rx_drop++;
             flags = (u8)(flags | SPI_FL_RX_OVF);
             continue;
         }
-        rx_mem[rx_w & PT_MASK] = buf[i];
+        rx_mem[rx_w & PT_RX_MASK] = buf[i];
         rx_w++;
     }
 }
@@ -242,7 +261,7 @@ static void on_xfer(const spi_frame_t *in)
         u16 ahead = (u16)(flow.rx_next - flow.rx_base);
         idx = (u16)(rx_r + ahead);
         for (i = 0; i < nsend; i++)
-            out[7 + i] = rx_mem[(idx + i) & PT_MASK];
+            out[7 + i] = rx_mem[(idx + i) & PT_RX_MASK];
     }
     spi_flow_rx_emit(&flow, nsend, nsend ? 1 : 0);
     spi_put_be16(out + 5, spi_flow_rx_unsent(&flow));
@@ -268,9 +287,9 @@ static void on_status(const spi_frame_t *in)
     spi_put_be32(b + 3, uart_baud);
     spi_put_be16(b + 7, spi_flow_rx_used(&flow));
     spi_put_be16(b + 9, spi_flow_rx_unsent(&flow));
-    spi_put_be16(b + 11, PT_CAP);
+    spi_put_be16(b + 11, PT_RX_CAP);
     spi_put_be16(b + 13, tx_used());
-    spi_put_be16(b + 15, PT_CAP);
+    spi_put_be16(b + 15, PT_TX_CAP);
     spi_put_be16(b + 17, c_ok);
     spi_put_be16(b + 19, c_size);
     spi_put_be16(b + 21, c_crc);
@@ -431,19 +450,29 @@ static void finish_dma(void)
     }
     if (ab && !done) {
         c_blk_fail++;
-        err_code(dma_seq, SPI_ERR_BLK);
+        dma_hold = 0;
         armed = 0;
+        err_code(dma_seq, SPI_ERR_BLK);
         return;
     }
     if (dma_dir == 1) {
-        got = spi_crc16(dma_ptr, dma_len);
+        /* FLUSH 把环清掉之后，这块不能再提交，否则偏移和指针会错开。 */
+        if (dma_gen != ring_gen) {
+            dma_hold = 0;
+            armed = 0;
+            return;
+        }
+        got = spi_crc16(tx_bounce, dma_len);
         if (got == dma_crc) {
+            tx_copy_wrap(tx_bounce, dma_len);
             tx_w = (u16)(tx_commit + dma_len);
             tx_commit = tx_w;
+            dma_hold = 0;
             spi_flow_tx_commit(&flow, dma_len);
             status = SPI_BLK_ST_OK;
             c_blk_ok++;
         } else {
+            dma_hold = 0;
             status = SPI_BLK_ST_CRC;
             c_blk_fail++;
         }
@@ -492,6 +521,13 @@ static void on_blk_up(const spi_frame_t *in)
         }
         if (go_up_on && in->seq == go_up_seq)
             return;
+        if (dma_on || tx_free() < arm_len) {
+            u8 e[3];
+            e[0] = SPI_ERR_BUSY;
+            spi_put_be16(e + 1, tx_free());
+            reply_err(in->seq, e, 3);
+            return;
+        }
         go_up_on = 1;
         go_up_seq = in->seq;
         dma_id = id;
@@ -499,7 +535,9 @@ static void on_blk_up(const spi_frame_t *in)
         dma_crc = arm_crc;
         dma_seq = in->seq;
         dma_dir = 1;
-        dma_ptr = tx_mem + (tx_commit & PT_MASK);
+        dma_hold = arm_len;
+        dma_gen = ring_gen;
+        dma_ptr = tx_bounce;
         dma_t0 = co_tick_get();
         dma_kick(dma_ptr, dma_len, 1);
         return;
@@ -524,7 +562,7 @@ static void on_blk_up(const spi_frame_t *in)
         err_code(in->seq, SPI_ERR_BUSY);
         return;
     }
-    space = tx_contig();
+    space = tx_free();
     if (blen > space) {
         u8 e[3];
         e[0] = SPI_ERR_BUSY;
@@ -586,13 +624,13 @@ static void on_blk_dn(const spi_frame_t *in)
         {
             u16 i;
             for (i = 0; i < arm_len; i++)
-                dn_pad_mem[1 + i] = rx_mem[(rx_r + (u16)(flow.rx_next - flow.rx_base) + i) & PT_MASK];
+                dn_pad_mem[1 + i] = rx_mem[(rx_r + (u16)(flow.rx_next - flow.rx_base) + i) & PT_RX_MASK];
         }
         dma_ptr = dn_pad_mem;
         dma_kick(dma_ptr, (u16)(arm_len + 1), 0);
 #else
         idx = (u16)(rx_r + (u16)(flow.rx_next - flow.rx_base));
-        dma_ptr = rx_mem + (idx & PT_MASK);
+        dma_ptr = rx_mem + (idx & PT_RX_MASK);
         dma_kick(dma_ptr, arm_len, 0);
 #endif
         return;
@@ -623,7 +661,7 @@ static void on_blk_dn(const spi_frame_t *in)
     if (blen > max_len)
         blen = max_len;
     idx = (u16)(rx_r + (u16)(flow.rx_next - flow.rx_base));
-    contig = (u16)(PT_CAP - (idx & PT_MASK));
+    contig = (u16)(PT_RX_CAP - (idx & PT_RX_MASK));
     if (blen > contig)
         blen = contig;
     if (blen == 0) {
@@ -641,7 +679,7 @@ static void on_blk_dn(const spi_frame_t *in)
     armed = 1;
     arm_id = id;
     arm_len = blen;
-    arm_crc = spi_crc16(rx_mem + (idx & PT_MASK), blen);
+    arm_crc = spi_crc16(rx_mem + (idx & PT_RX_MASK), blen);
     b[0] = SPI_BLK_PHASE_ARM;
     b[1] = SPI_BLK_ST_OK;
     b[2] = id;
@@ -669,6 +707,9 @@ static void flush_rings(u8 bits)
     if ((bits & SPI_FLUSH_ZERO) == SPI_FLUSH_ZERO) {
         rx_r = rx_w = 0;
         tx_w = tx_commit = tx_uart = 0;
+        ring_gen++;
+        dma_hold = 0;
+        armed = 0;
         /* spi_flow_init 在 Flash，关中断时不能调用。 */
         flow.tx_expect = 0;
         flow.rx_base = 0;
@@ -802,7 +843,7 @@ static int pull_ok(void)
     u16 n = 0;
     int got = 0;
     while (rx_r != rx_w) {
-        u8 ch = rx_mem[rx_r & PT_MASK];
+        u8 ch = rx_mem[rx_r & PT_RX_MASK];
         rx_r++;
         n++;
         if (hs_ok == 0 && ch == 'O')
@@ -915,11 +956,30 @@ static void baud_job(void)
 
 static void uart_tx(void)
 {
-    u16 n = 0;
+    u16 n;
+    u16 budget;
+    u8 pending;
+    u32 t0;
+
     if (modem_state != 3)
         return;
-    while (tx_uart != tx_commit && n < 32) {
-        uart1_send_byte(tx_mem[tx_uart & PT_MASK]);
+    if (tx_uart == tx_commit)
+        return;
+    /* UART1 没有 TX DMA。有控制帧等着时先写一段再回去组回复；
+       没有帧就一直写，最多约 8ms，免得挡住 CS 超时和喂狗。 */
+    pending = spi_slave_frame_pending();
+    budget = pending ? PT_UART_BUDGET : PT_TX_CAP;
+    t0 = co_tick_get();
+    n = 0;
+    while (tx_uart != tx_commit && n < budget) {
+        if (!(UART1CON & BIT(8))) {
+            if (!pending && spi_slave_frame_pending())
+                return;
+            if ((u32)(co_tick_get() - t0) >= PT_UART_IDLE_MS)
+                return;
+            continue;
+        }
+        UART1DATA = tx_mem[tx_uart & PT_TX_MASK];
         tx_uart++;
         n++;
     }
@@ -943,6 +1003,9 @@ void pt_init(void)
     go_up_seq = 0;
     go_dn_on = 0;
     go_dn_seq = 0;
+    dma_hold = 0;
+    ring_gen = 0;
+    dma_gen = 0;
 }
 
 static void watch_cs(void)
