@@ -55,6 +55,8 @@
 > **状态：已实现。** 速率仍是估算，要以板上实测为准。上行环 16 KB（显示 RAM），下行环 2 KB。BLK_DN 的垫字节默认关闭。
 >
 > PHY_INT、PHY_RST 的 1106 脚号已在 2026-10-08 量通（GPIO1_B1 / GPIO1_B2）。不接 PHY_INT 时仍可轮询。接上之后只是把"空闲轮询"换成"等中断"，帧格式和命令都不变。
+>
+> **工作基线**是 tag `v2-armgo-67k` = `cad77e95`。实测、复测命令和 COM3 识别见 [baseline-v2-armgo.md](baseline-v2-armgo.md)。下文「2026-10-09 起」的 CS 上升沿快路属于 `f383d835`，不是这个 tag。
 
 ---
 
@@ -572,7 +574,7 @@ sequenceDiagram
 | 31 | 2 | blk_fail | 失败的 DMA 块（CRC 错 + 超时 + 中止） |
 | 33 | 2 | rx_rewind | 下行退回重发次数 |
 | 35 | 2 | handshake_fail | 握手失败次数 |
-| 37 | 4 | fw_build | 固件版本号（建议填 git 短哈希的前 4 字节） |
+| 37 | 4 | fw_build | 编译 `port_pt.o` 时写入的 git 短哈希前 4 字节。增量编译可能停在上一版，不能用来区分 `cad77e95` 和 `f383d835`，见 [baseline-v2-armgo.md](baseline-v2-armgo.md) |
 | 41 | 3 | uptime_s | 上电秒数，u24（约 194 天回绕） |
 | 44 | 2 | spi_reset | SPI 外设重置次数（不复位 MCU） |
 | 46 | 2 | blk_abort | 块超时或 CS 提前抬高的次数 |
