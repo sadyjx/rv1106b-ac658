@@ -15,8 +15,10 @@ u16  spi_slave_frame_take(const u8 **buf, u32 *seq);
 
 void spi_slave_log(void);
 
-/* 清四条幂等槽。只在主循环调用，不要在关中断或 ISR 里调用。 */
+/* 丢掉上一帧回复。只在主循环调用，不要在关中断或 ISR 里调用。 */
 void spi_slave_idem_clear(void);
+u32  spi_slave_session(void);
+void spi_slave_session_set(u32 id);
 void spi_slave_reply(u8 cmd, u16 seq, const u8 *data, u16 len);
 void spi_slave_reply_err(u16 seq, const u8 *data, u16 len);
 /* 调用方已经关 SPI 字节中断。DMA 回到逐字节时丢掉残留，预装一帧合法回复，不拉 PHY_INT。 */

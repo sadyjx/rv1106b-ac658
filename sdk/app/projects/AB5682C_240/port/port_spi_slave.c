@@ -353,17 +353,14 @@ static volatile u16 log_len;
 static volatile u8  rx_discard;
 static volatile u8  rx_lost;
 
-/* 每个会改流或启动 DMA 的命令只记最近一次 seq 和当时的回复。 */
-static u8  idem_on[4];
-static u8  idem_cmd[4];
-static u16 idem_seq[4];
-static u8  idem_rep[4][SPI_FRAME_SIZE];
+/* 停等只留上一帧。序号相等就重放这一份，不相等就是新帧。 */
+static u8  last_on;
+static u16 last_seq;
+static u8  last_rep[SPI_FRAME_SIZE];
+static u32 session_id;
 static u8  idem_pend;
 static u8  idem_pend_cmd;
 static u16 idem_pend_seq;
-/* 上一帧解码成功的 seq。回退超过 1 视为新会话，先丢掉幂等表。 */
-static u16 seq_last;
-static u8  seq_seen;
 
 static volatile u8 img_mode;
 static volatile u8 img_done;
@@ -452,49 +449,63 @@ static void crit_drop(void)
     GLOBAL_INT_RESTORE();
 }
 
-static int idem_slot(u8 cmd)
-{
-    if (cmd == SPI_CMD_XFER)
-        return 0;
-    if (cmd == SPI_CMD_BLK_UP)
-        return 1;
-    if (cmd == SPI_CMD_BLK_DN)
-        return 2;
-    if (cmd == SPI_CMD_CTRL)
-        return 3;
-    return -1;
-}
-
 static void idem_save(u8 cmd, u16 seq, const u8 *encoded)
 {
-    int slot = idem_slot(cmd);
-    if (slot < 0)
-        return;
-    memcpy(idem_rep[slot], encoded, SPI_FRAME_SIZE);
-    idem_cmd[slot] = cmd;
-    idem_seq[slot] = seq;
-    idem_on[slot] = 1;
+    (void)cmd;
+    memcpy(last_rep, encoded, SPI_FRAME_SIZE);
+    last_seq = seq;
+    last_on = 1;
 }
 
-static u8 idem_replay(u8 cmd, u16 seq)
+static u8 last_replay(u16 seq)
 {
-    int slot = idem_slot(cmd);
-    if (slot < 0 || !idem_on[slot] || idem_cmd[slot] != cmd || idem_seq[slot] != seq)
+    if (!last_on || !spi_seq_is_retry(last_seq, seq))
         return 0;
-    crit_tx_install(idem_rep[slot], idem_rep[slot][3]);
+    crit_tx_install(last_rep, last_rep[3]);
     return 1;
+}
+
+/* 这一帧没有另装回复（ARMGO 成功）。把当前 MISO 记成该 seq 的重发内容。 */
+AT_SPI
+static void last_capture(u16 seq)
+{
+    u32 spi_ie;
+
+    GLOBAL_INT_DISABLE();
+    spi_ie = spi_byte_irq_mask();
+    memcpy(last_rep, tx, SPI_FRAME_SIZE);
+    last_seq = seq;
+    last_on = 1;
+    spi_byte_irq_unmask(spi_ie);
+    GLOBAL_INT_RESTORE();
 }
 
 void spi_slave_idem_clear(void)
 {
-    u8 i;
-
-    for (i = 0; i < 4; i++) {
-        idem_on[i] = 0;
-        idem_cmd[i] = 0;
-        idem_seq[i] = 0;
-    }
+    last_on = 0;
+    last_seq = 0;
     idem_pend = 0;
+}
+
+u32 spi_slave_session(void)
+{
+    return session_id;
+}
+
+void spi_slave_session_set(u32 id)
+{
+    session_id = id;
+}
+
+/* 新会话的 FLUSH 必须真正执行，即使序号碰巧等于上一帧。 */
+static int flush_new_session(const spi_frame_t *in)
+{
+    u32 sid;
+
+    if (in->cmd != SPI_CMD_CTRL || in->len < 1 || in->data[0] != SPI_CTRL_FLUSH)
+        return 0;
+    sid = spi_flush_session_id(in->data, in->len);
+    return spi_session_is_new(session_id, sid);
 }
 
 static void proto_load(const spi_frame_t *f)
@@ -637,13 +648,8 @@ static void proto_on_frame(const u8 *frm)
         return;
     }
 
-    /* 新进程从 seq=1 重计。差 ≤ -2 才清表；差 0 / -1 仍是重发，不能把已经提交的 XFER 冲掉。 */
-    if (seq_seen && spi_seq_restart(seq_last, in.seq))
-        spi_slave_idem_clear();
-    seq_last = in.seq;
-    seq_seen = 1;
-
-    if (idem_replay(in.cmd, in.seq))
+    /* 会话号 0 或与当前不同：不当重发。会话内只看序号相不相等。 */
+    if (!flush_new_session(&in) && last_replay(in.seq))
         return;
 
     pt_note_decode(SPI_DEC_OK);
@@ -655,6 +661,8 @@ static void proto_on_frame(const u8 *frm)
     else
         pt_on_frame(&in);
     idem_pend = 0;
+    if (!(last_on && spi_seq_is_retry(last_seq, in.seq)))
+        last_capture(in.seq);
 }
 
 static void proto_finish_buf(const u8 *frm, u16 n)
@@ -885,9 +893,9 @@ void spi_slave_init(void)
     rx_discard = 0;
     rx_lost = 0;
     idem_pend = 0;
-    idem_on[0] = idem_on[1] = idem_on[2] = idem_on[3] = 0;
-    seq_seen = 0;
-    seq_last = 0;
+    last_on = 0;
+    last_seq = 0;
+    session_id = 0;
 
     memset(&empty, 0, sizeof(empty));
     empty.version = SPI_VERSION;

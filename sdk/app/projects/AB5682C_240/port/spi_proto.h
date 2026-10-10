@@ -77,6 +77,10 @@
 #define SPI_FLUSH_TX        0x01
 #define SPI_FLUSH_RX        0x02
 #define SPI_FLUSH_ZERO      0x04
+/* 请求 len=2：无会话号，视作 0。len>=6 时载荷 [2..5] 为会话号 u32 大端。 */
+#define SPI_FLUSH_REQ_LEN   6
+/* 回复 26 字节。前 6 字节仍是 sub/0/tx_expect/rx_base，旧探针只读到这里。 */
+#define SPI_FLUSH_RSP_LEN   26
 
 #define SPI_STATUS_LEN      48
 
@@ -108,8 +112,12 @@ int spi_frame_encode(const spi_frame_t *in, uint8_t out[SPI_FRAME_SIZE]);
 int spi_frame_decode(const uint8_t in[SPI_FRAME_SIZE], spi_frame_t *out);
 
 int  spi_off_cmp(uint16_t a, uint16_t b);
-/* 16 位序号环上的有符号差 < -1：新会话。0 和 -1 仍是重发。 */
-int  spi_seq_restart(uint16_t last, uint16_t seq);
+/* 停等：序号等于上一帧才是重发。不比较大小，回绕自然变成新帧。 */
+int      spi_seq_is_retry(uint16_t last, uint16_t seq);
+/* CTRL 载荷。短于 6 字节或 data 为空时返回 0。 */
+uint32_t spi_flush_session_id(const uint8_t *data, uint16_t len);
+/* 0 总是新会话。非 0 且与从机当前值不同也是新会话。 */
+int      spi_session_is_new(uint32_t current, uint32_t incoming);
 
 void spi_flow_init(spi_flow_t *f);
 int  spi_flow_tx_plan(const spi_flow_t *f, uint16_t tx_off, uint16_t len,

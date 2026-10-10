@@ -921,10 +921,22 @@ static void flush_rings(u8 bits)
     GLOBAL_INT_RESTORE();
 }
 
+static void put_fw_info(u8 *p)
+{
+    u32 remain;
+
+    p[0] = SPI_VERSION;
+    p[1] = (u8)(PT_FW_DIRTY ? 1 : 0);
+    spi_put_be32(p + 2, (u32)PT_FW_BUILD);
+    spi_put_be32(p + 6, (u32)PT_BUILD_UNIX);
+    remain = (u32)&__sram_size - (u32)&__comm_size - (u32)&__bss_size;
+    spi_put_be32(p + 10, remain);
+}
+
 static void on_ctrl(const spi_frame_t *in)
 {
     u8 sub;
-    u8 b[16];
+    u8 b[32];
     u32 baud;
 
     if (in->len < 1) {
@@ -971,11 +983,18 @@ static void on_ctrl(const spi_frame_t *in)
     }
     if (sub == SPI_CTRL_FLUSH) {
         u8 bits;
+        u32 sid;
+        int fresh;
         if (in->len < 2) {
             err_code(in->seq, SPI_ERR_BAD_LEN);
             return;
         }
         bits = in->data[1];
+        sid = spi_flush_session_id(in->data, in->len);
+        fresh = spi_session_is_new(spi_slave_session(), sid);
+        /* 新会话一律归零，不看主机有没有把 bit2 带齐。 */
+        if (fresh)
+            bits = (u8)(SPI_FLUSH_TX | SPI_FLUSH_RX | SPI_FLUSH_ZERO);
         if ((bits & SPI_FLUSH_ZERO) && (bits & (SPI_FLUSH_TX | SPI_FLUSH_RX)) != (SPI_FLUSH_TX | SPI_FLUSH_RX)) {
             err_code(in->seq, SPI_ERR_PARAM);
             return;
@@ -983,10 +1002,14 @@ static void on_ctrl(const spi_frame_t *in)
         flush_rings(bits);
         if (bits & SPI_FLUSH_ZERO)
             spi_slave_idem_clear();
+        if (fresh)
+            spi_slave_session_set(sid);
         spi_put_be16(b + 2, flow.tx_expect);
         spi_put_be16(b + 4, flow.rx_base);
         spi_put_be16(b + 6, flow.rx_next);
-        reply(SPI_CMD_CTRL, in->seq, b, 8);
+        put_fw_info(b + 8);
+        spi_put_be32(b + 22, sid);
+        reply(SPI_CMD_CTRL, in->seq, b, SPI_FLUSH_RSP_LEN);
         return;
     }
     if (sub == SPI_CTRL_HINT) {
@@ -1007,13 +1030,7 @@ static void on_ctrl(const spi_frame_t *in)
         return;
     }
     if (sub == SPI_CTRL_INFO) {
-        u32 remain;
-        b[2] = SPI_VERSION;
-        b[3] = (u8)(PT_FW_DIRTY ? 1 : 0);
-        spi_put_be32(b + 4, (u32)PT_FW_BUILD);
-        spi_put_be32(b + 8, (u32)PT_BUILD_UNIX);
-        remain = (u32)&__sram_size - (u32)&__comm_size - (u32)&__bss_size;
-        spi_put_be32(b + 12, remain);
+        put_fw_info(b + 2);
         reply(SPI_CMD_CTRL, in->seq, b, 16);
         return;
     }

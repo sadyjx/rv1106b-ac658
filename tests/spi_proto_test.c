@@ -86,17 +86,30 @@ static void test_rx_rewind(void)
     expect(spi_flow_rx_ack(&f, 200, &rewind) != 0, "ack ahead is OFFSET");
 }
 
-static void test_seq_restart(void)
+static void test_session_dedup(void)
 {
-    expect(!spi_seq_restart(100, 100), "same seq is replay");
-    expect(!spi_seq_restart(100, 99), "delta -1 is immediate retry");
-    expect(spi_seq_restart(100, 98), "delta -2 starts a session");
-    expect(spi_seq_restart(5, 1), "probe restart from 1");
-    expect(spi_seq_restart(3, 1), "flush seq 3 then new seq 1");
-    expect(!spi_seq_restart(2, 1), "only one step back stays replay");
-    expect(!spi_seq_restart(65535, 1), "wrap 65535 to 1 is +2");
-    expect(!spi_seq_restart(65535, 0), "wrap backward by 1");
-    expect(!spi_seq_restart(0, 1), "forward by 1");
+    uint8_t raw[8];
+
+    expect(spi_seq_is_retry(1, 1), "same seq is retry");
+    expect(spi_seq_is_retry(0, 0), "seq 0 retried");
+    expect(spi_seq_is_retry(65535, 65535), "max seq retried");
+    expect(!spi_seq_is_retry(1, 2), "next seq is a new frame");
+    expect(!spi_seq_is_retry(100, 99), "smaller seq is not ordered");
+    expect(!spi_seq_is_retry(65535, 0), "wrap is a new frame");
+    expect(!spi_seq_is_retry(0, 65535), "wrap the other way is new");
+
+    raw[0] = SPI_CTRL_FLUSH;
+    raw[1] = (uint8_t)(SPI_FLUSH_TX | SPI_FLUSH_RX | SPI_FLUSH_ZERO);
+    expect(spi_flush_session_id(raw, 2) == 0, "short flush has session 0");
+    expect(spi_flush_session_id(raw, 5) == 0, "truncated session id is 0");
+    expect(spi_flush_session_id(0, 6) == 0, "null payload is session 0");
+    spi_put_be32(raw + 2, 0xA1B2C3D4);
+    expect(spi_flush_session_id(raw, 6) == 0xA1B2C3D4u, "session id at payload+2");
+    expect(spi_session_is_new(0x11, 0), "session 0 is always new");
+    expect(spi_session_is_new(0, 0), "session 0 is new when current is 0");
+    expect(spi_session_is_new(0x11, 0x22), "different session is new");
+    expect(!spi_session_is_new(0x11, 0x11), "same session stays");
+    expect(SPI_FLUSH_REQ_LEN == 6 && SPI_FLUSH_RSP_LEN == 26, "flush lengths");
     expect(SPI_CTRL_INFO == 7 && SPI_CTRL_FLUSH == 3, "ctrl info and flush ids");
 }
 
@@ -125,7 +138,7 @@ int main(void)
     test_crc_and_frame();
     test_tx_plan();
     test_rx_rewind();
-    test_seq_restart();
+    test_session_dedup();
     test_xfer_parse();
     if (g_fails) {
         fprintf(stderr, "failed %d of %d\n", g_fails, g_cases);
