@@ -86,6 +86,20 @@ static void test_rx_rewind(void)
     expect(spi_flow_rx_ack(&f, 200, &rewind) != 0, "ack ahead is OFFSET");
 }
 
+static void test_seq_restart(void)
+{
+    expect(!spi_seq_restart(100, 100), "same seq is replay");
+    expect(!spi_seq_restart(100, 99), "delta -1 is immediate retry");
+    expect(spi_seq_restart(100, 98), "delta -2 starts a session");
+    expect(spi_seq_restart(5, 1), "probe restart from 1");
+    expect(spi_seq_restart(3, 1), "flush seq 3 then new seq 1");
+    expect(!spi_seq_restart(2, 1), "only one step back stays replay");
+    expect(!spi_seq_restart(65535, 1), "wrap 65535 to 1 is +2");
+    expect(!spi_seq_restart(65535, 0), "wrap backward by 1");
+    expect(!spi_seq_restart(0, 1), "forward by 1");
+    expect(SPI_CTRL_INFO == 7 && SPI_CTRL_FLUSH == 3, "ctrl info and flush ids");
+}
+
 static void test_xfer_parse(void)
 {
     uint8_t raw[8];
@@ -111,6 +125,7 @@ int main(void)
     test_crc_and_frame();
     test_tx_plan();
     test_rx_rewind();
+    test_seq_restart();
     test_xfer_parse();
     if (g_fails) {
         fprintf(stderr, "failed %d of %d\n", g_fails, g_cases);

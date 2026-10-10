@@ -72,6 +72,7 @@
 #define SPI_CTRL_HINT       4
 #define SPI_CTRL_CLEAR      5
 #define SPI_CTRL_MCU_RESET  6   /* 看门狗复位 658 自身，载荷须为 A5 5A */
+#define SPI_CTRL_INFO       7   /* 无副作用。git 短哈希、dirty、编译时间、协议版本、SRAM 余量 */
 
 #define SPI_FLUSH_TX        0x01
 #define SPI_FLUSH_RX        0x02
@@ -107,6 +108,8 @@ int spi_frame_encode(const spi_frame_t *in, uint8_t out[SPI_FRAME_SIZE]);
 int spi_frame_decode(const uint8_t in[SPI_FRAME_SIZE], spi_frame_t *out);
 
 int  spi_off_cmp(uint16_t a, uint16_t b);
+/* 16 位序号环上的有符号差 < -1：新会话。0 和 -1 仍是重发。 */
+int  spi_seq_restart(uint16_t last, uint16_t seq);
 
 void spi_flow_init(spi_flow_t *f);
 int  spi_flow_tx_plan(const spi_flow_t *f, uint16_t tx_off, uint16_t len,

@@ -133,6 +133,12 @@ int spi_off_cmp(uint16_t a, uint16_t b)
     return (int)(int16_t)(a - b);
 }
 
+int spi_seq_restart(uint16_t last, uint16_t seq)
+{
+    /* 先折回 16 位再看符号。65535→1 的差是 +2，不是新会话。 */
+    return (int16_t)(uint16_t)(seq - last) < -1;
+}
+
 void spi_flow_init(spi_flow_t *f)
 {
     if (f)

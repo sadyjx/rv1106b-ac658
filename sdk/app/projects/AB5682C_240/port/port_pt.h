@@ -12,6 +12,12 @@
 #ifndef PT_FW_BUILD
 #define PT_FW_BUILD 0
 #endif
+#ifndef PT_FW_DIRTY
+#define PT_FW_DIRTY 1
+#endif
+#ifndef PT_BUILD_UNIX
+#define PT_BUILD_UNIX 0
+#endif
 
 void pt_init(void);
 void pt_note_decode(int dec);
@@ -19,6 +25,7 @@ void pt_poll(void);
 void pt_on_frame(const spi_frame_t *in);
 
 void pt_uart_rx(const u8 *buf, u16 len);
+u32  pt_uart_rx_bytes(void);
 u8   pt_dma_active(void);
 /* cs_high 是当前电平。edge=1 表示 CS 上升沿，本块的 CS 已经低过。
    只有见过下降（或 DMA 计数已消耗）之后的上升才结束这一块。 */

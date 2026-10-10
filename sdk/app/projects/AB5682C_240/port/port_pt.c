@@ -26,6 +26,9 @@
 #define AT_SPI __attribute__((section(".com_text.spi"), noinline))
 #define AT_ISR __attribute__((section(".com_text.isr"), noinline))
 
+/* 链接脚本绝对符号，地址就是数值。和 print_comm_info 同一算法。 */
+extern u32 __sram_size, __comm_size, __bss_size;
+
 AT_SPI
 static void dma_hw_byte(void);
 
@@ -34,6 +37,7 @@ static u8  tx_bounce[PT_TX_BOUNCE] __attribute__((aligned(4)));
 static u8  tx_mem[PT_TX_CAP] AT(.pt.txring);
 static volatile u16 rx_w;
 static volatile u16 rx_r;
+static volatile u32 uart_rx_bytes;
 static u16 tx_w;
 static u16 tx_commit;
 static u16 tx_uart;
@@ -146,6 +150,7 @@ AT_ISR
 void pt_uart_rx(const u8 *buf, u16 len)
 {
     u16 i;
+    uart_rx_bytes += len;
     for (i = 0; i < len; i++) {
         if ((u16)(rx_w - rx_r) >= PT_RX_CAP) {
             if (c_rx_drop != 0xFFFF)
@@ -156,6 +161,11 @@ void pt_uart_rx(const u8 *buf, u16 len)
         rx_mem[rx_w & PT_RX_MASK] = buf[i];
         rx_w++;
     }
+}
+
+u32 pt_uart_rx_bytes(void)
+{
+    return uart_rx_bytes;
 }
 
 AT_ISR
@@ -879,12 +889,27 @@ static void flush_rings(u8 bits)
         flow.rx_next = flow.rx_end;
     }
     if ((bits & SPI_FLUSH_ZERO) == SPI_FLUSH_ZERO) {
+        /* 停掉还在跑的块。dma_hw_byte 在 SRAM，这里已经关中断。 */
+        if (dma_on)
+            dma_hw_byte();
+        dma_on = 0;
+        dma_exit = 0;
+        dma_started = 0;
+        dma_done = 0;
+        dma_abort = 0;
+        go_up_on = 0;
+        go_dn_on = 0;
+        go_up_seq = 0;
+        go_dn_seq = 0;
+        prev_id = 0;
+        prev_st = SPI_BLK_ST_NONE;
         rx_r = rx_w = 0;
         tx_w = tx_commit = tx_uart = 0;
         ring_gen++;
         dma_hold = 0;
         armed = 0;
-        /* spi_flow_init 在 Flash，关中断时不能调用。 */
+        flags = (u8)(flags & (u8)~(SPI_FL_RX_OVF | SPI_FL_UART_ERR));
+        /* spi_flow_init 在 Flash，关中断时不能调用。幂等表也在 Flash，调用方清。 */
         flow.tx_expect = 0;
         flow.rx_base = 0;
         flow.rx_next = 0;
@@ -899,7 +924,7 @@ static void flush_rings(u8 bits)
 static void on_ctrl(const spi_frame_t *in)
 {
     u8 sub;
-    u8 b[8];
+    u8 b[16];
     u32 baud;
 
     if (in->len < 1) {
@@ -956,9 +981,12 @@ static void on_ctrl(const spi_frame_t *in)
             return;
         }
         flush_rings(bits);
+        if (bits & SPI_FLUSH_ZERO)
+            spi_slave_idem_clear();
         spi_put_be16(b + 2, flow.tx_expect);
         spi_put_be16(b + 4, flow.rx_base);
-        reply(SPI_CMD_CTRL, in->seq, b, 6);
+        spi_put_be16(b + 6, flow.rx_next);
+        reply(SPI_CMD_CTRL, in->seq, b, 8);
         return;
     }
     if (sub == SPI_CTRL_HINT) {
@@ -976,6 +1004,17 @@ static void on_ctrl(const spi_frame_t *in)
         c_rx_drop = c_uart = c_blk_ok = c_blk_fail = 0;
         c_rewind = c_hs_fail = c_spi_reset = c_blk_abort = 0;
         reply(SPI_CMD_CTRL, in->seq, b, 2);
+        return;
+    }
+    if (sub == SPI_CTRL_INFO) {
+        u32 remain;
+        b[2] = SPI_VERSION;
+        b[3] = (u8)(PT_FW_DIRTY ? 1 : 0);
+        spi_put_be32(b + 4, (u32)PT_FW_BUILD);
+        spi_put_be32(b + 8, (u32)PT_BUILD_UNIX);
+        remain = (u32)&__sram_size - (u32)&__comm_size - (u32)&__bss_size;
+        spi_put_be32(b + 12, remain);
+        reply(SPI_CMD_CTRL, in->seq, b, 16);
         return;
     }
     err_code(in->seq, SPI_ERR_PARAM);
@@ -1180,6 +1219,7 @@ void pt_init(void)
 {
     memset(&flow, 0, sizeof flow);
     rx_w = rx_r = 0;
+    uart_rx_bytes = 0;
     tx_w = tx_commit = tx_uart = 0;
     flags = 0;
     modem_state = 0;

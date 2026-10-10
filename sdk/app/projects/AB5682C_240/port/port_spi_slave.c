@@ -361,6 +361,9 @@ static u8  idem_rep[4][SPI_FRAME_SIZE];
 static u8  idem_pend;
 static u8  idem_pend_cmd;
 static u16 idem_pend_seq;
+/* 上一帧解码成功的 seq。回退超过 1 视为新会话，先丢掉幂等表。 */
+static u16 seq_last;
+static u8  seq_seen;
 
 static volatile u8 img_mode;
 static volatile u8 img_done;
@@ -480,6 +483,18 @@ static u8 idem_replay(u8 cmd, u16 seq)
         return 0;
     crit_tx_install(idem_rep[slot], idem_rep[slot][3]);
     return 1;
+}
+
+void spi_slave_idem_clear(void)
+{
+    u8 i;
+
+    for (i = 0; i < 4; i++) {
+        idem_on[i] = 0;
+        idem_cmd[i] = 0;
+        idem_seq[i] = 0;
+    }
+    idem_pend = 0;
 }
 
 static void proto_load(const spi_frame_t *f)
@@ -621,6 +636,12 @@ static void proto_on_frame(const u8 *frm)
         proto_bad_frame(reason, SPI_FRAME_SIZE, seq);
         return;
     }
+
+    /* 新进程从 seq=1 重计。差 ≤ -2 才清表；差 0 / -1 仍是重发，不能把已经提交的 XFER 冲掉。 */
+    if (seq_seen && spi_seq_restart(seq_last, in.seq))
+        spi_slave_idem_clear();
+    seq_last = in.seq;
+    seq_seen = 1;
 
     if (idem_replay(in.cmd, in.seq))
         return;
@@ -865,6 +886,8 @@ void spi_slave_init(void)
     rx_lost = 0;
     idem_pend = 0;
     idem_on[0] = idem_on[1] = idem_on[2] = idem_on[3] = 0;
+    seq_seen = 0;
+    seq_last = 0;
 
     memset(&empty, 0, sizeof(empty));
     empty.version = SPI_VERSION;
@@ -1001,7 +1024,7 @@ void spi_slave_log(void)
     APP_LOG("[SPI] cmd=%02x seq=%u len=%u err=%u ok=%u short=%u crc=%u fmt=%u drop=%u down=%u\r\n",
             (unsigned)cmd, (unsigned)seq, (unsigned)len, (unsigned)err,
             (unsigned)st_ok, (unsigned)st_short, (unsigned)st_crc, (unsigned)st_fmt,
-            (unsigned)st_drop, 0);
+            (unsigned)st_drop, (unsigned)pt_uart_rx_bytes());
 }
 
 void spi_slave_test(void)

@@ -24,6 +24,25 @@ BINDIR := Output/bin
 OBJDIR := Output/obj
 PREBUILD_STAMP := $(OBJDIR)/.prebuild.stamp
 
+# 解析时写出 stamp。哈希、dirty、编译时间任一变化就更新文件，port_pt.o 必须重编。
+# 编译时间每秒都变，所以每次 make 都会重编这一份，避免增量链接留下旧的 PT_FW_BUILD。
+# dirty 只看已跟踪文件，未跟踪的 dcf / 文档不把固件标脏。
+PT_FW_HASH := $(shell git -C $(AC658) rev-parse --short=8 HEAD 2>/dev/null)
+PT_FW_DIRTY := $(shell git -C $(AC658) diff --quiet && git -C $(AC658) diff --cached --quiet && echo 0 || echo 1)
+PT_BUILD_UNIX := $(shell date +%s)
+ifeq ($(strip $(PT_FW_HASH)),)
+PT_FW_HASH := 00000000
+PT_FW_DIRTY := 1
+endif
+PT_FW_STAMP := $(OBJDIR)/pt_fw_build.stamp
+$(shell mkdir -p $(OBJDIR); \
+	printf '%s\n%s\n%s\n' '$(PT_FW_HASH)' '$(PT_FW_DIRTY)' '$(PT_BUILD_UNIX)' > $(PT_FW_STAMP).tmp; \
+	if cmp -s $(PT_FW_STAMP).tmp $(PT_FW_STAMP); then rm -f $(PT_FW_STAMP).tmp; \
+	else mv $(PT_FW_STAMP).tmp $(PT_FW_STAMP); fi)
+$(PT_FW_STAMP):
+	mkdir -p $(dir $@)
+	printf '%s\n%s\n%s\n' '$(PT_FW_HASH)' '$(PT_FW_DIRTY)' '$(PT_BUILD_UNIX)' > $@
+
 LIBS := \
 	-L../../platform/libs \
 	-lplatform \
@@ -1189,9 +1208,9 @@ Output/obj/projects/AB5682C_240/port/at_parser.o: port/at_parser.c
 	mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
-Output/obj/projects/AB5682C_240/port/port_pt.o: port/port_pt.c
+Output/obj/projects/AB5682C_240/port/port_pt.o: port/port_pt.c $(PT_FW_STAMP)
 	mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(INCLUDES) -DPT_FW_BUILD=0x$(shell git -C $(AC658) rev-parse --short=8 HEAD) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+	$(CC) $(CFLAGS) $(INCLUDES) -DPT_FW_BUILD=0x$(PT_FW_HASH) -DPT_FW_DIRTY=$(PT_FW_DIRTY) -DPT_BUILD_UNIX=$(PT_BUILD_UNIX) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 Output/obj/projects/AB5682C_240/port/port_ctp.o: port/port_ctp.c
 	mkdir -p $(dir $@)
