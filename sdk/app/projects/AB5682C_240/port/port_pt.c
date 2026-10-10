@@ -26,6 +26,9 @@
 #define AT_SPI __attribute__((section(".com_text.spi"), noinline))
 #define AT_ISR __attribute__((section(".com_text.isr"), noinline))
 
+/* 链接脚本绝对符号，地址就是数值。和 print_comm_info 同一算法。 */
+extern u32 __sram_size, __comm_size, __bss_size;
+
 AT_SPI
 static void dma_hw_byte(void);
 
@@ -34,6 +37,7 @@ static u8  tx_bounce[PT_TX_BOUNCE] __attribute__((aligned(4)));
 static u8  tx_mem[PT_TX_CAP] AT(.pt.txring);
 static volatile u16 rx_w;
 static volatile u16 rx_r;
+static volatile u32 uart_rx_bytes;
 static u16 tx_w;
 static u16 tx_commit;
 static u16 tx_uart;
@@ -90,25 +94,15 @@ static u16 dma_hold;
 static u8  ring_gen;
 static u8  dma_gen;
 
-/* CS 中断快路用的影子时基：co_tick_get 在 libplatform.a（Flash），关中断区间不能调。
-   主循环每轮 pt_poll 开头刷新，最旧也只落后一轮循环。 */
-static volatile u32 pt_tick_ms;
-/* 主循环 handshake/baud_job 里的 pull_ok 会折 rx_base/rx_next/rx_end（多字段、非关中断）。
-   置 1 期间 CS 中断的快路把 XFER/STATUS 留给主循环、块结果留给 finish_dma 慢路。 */
-static volatile u8 flow_busy;
-
 #if PT_BLK_DN_PAD
 static u8 dn_pad_mem[PT_RX_CAP];
 #endif
 
-/* 这组小函数 CS 中断快路也要用，放 SRAM（关中断区间不能碰 Flash）。 */
-AT_SPI
 static u16 tx_used(void)
 {
     return (u16)(tx_commit - tx_uart);
 }
 
-AT_SPI
 static u16 tx_free(void)
 {
     u16 used = tx_used();
@@ -118,7 +112,6 @@ static u16 tx_free(void)
     return (u16)(PT_TX_CAP - used);
 }
 
-AT_SPI
 static void tx_put(const u8 *p, u16 n)
 {
     u16 i;
@@ -129,7 +122,6 @@ static void tx_put(const u8 *p, u16 n)
 }
 
 /* CRC 已经通过。按环尾 / 环头两段写入，不碰 tx_commit。 */
-AT_SPI
 static void tx_copy_wrap(const u8 *p, u16 n)
 {
     u16 idx = (u16)(tx_commit & PT_TX_MASK);
@@ -143,13 +135,11 @@ static void tx_copy_wrap(const u8 *p, u16 n)
     memcpy(tx_mem, p + tail, (size_t)(n - tail));
 }
 
-AT_SPI
 static void sync_rx_end(void)
 {
     flow.rx_end = (u16)(flow.rx_base + (u16)(rx_w - rx_r));
 }
 
-AT_SPI
 static void rx_drop_prefix(u16 old_base)
 {
     u16 n = (u16)(flow.rx_base - old_base);
@@ -160,6 +150,7 @@ AT_ISR
 void pt_uart_rx(const u8 *buf, u16 len)
 {
     u16 i;
+    uart_rx_bytes += len;
     for (i = 0; i < len; i++) {
         if ((u16)(rx_w - rx_r) >= PT_RX_CAP) {
             if (c_rx_drop != 0xFFFF)
@@ -170,6 +161,11 @@ void pt_uart_rx(const u8 *buf, u16 len)
         rx_mem[rx_w & PT_RX_MASK] = buf[i];
         rx_w++;
     }
+}
+
+u32 pt_uart_rx_bytes(void)
+{
+    return uart_rx_bytes;
 }
 
 AT_ISR
@@ -188,17 +184,17 @@ static u8 dma_count_moved(void)
 }
 
 AT_ISR
-u8 pt_dma_on_cs(u8 cs_high, u8 edge)
+void pt_dma_on_cs(u8 cs_high, u8 edge)
 {
     if (!dma_on)
-        return 0;
+        return;
     /* GO 之后 CS 本来就是高。没见过本块的下降、计数也没动，就还停在 armed。 */
     if (!dma_started) {
         if (edge || !cs_high || dma_count_moved())
             dma_started = 1;
     }
     if (!dma_started)
-        return 0;
+        return;
     /* 块已经开始。PHY_INT 拉低，等真正的回复装好再拉高。 */
     PHY_INT_LOW();
     if (SPI1CON & BIT(16)) {
@@ -206,13 +202,12 @@ u8 pt_dma_on_cs(u8 cs_high, u8 edge)
         dma_done = 1;
     }
     if (!cs_high)
-        return dma_exit;
+        return;
     if (!dma_done)
         dma_abort = 1;
     if (!dma_exit)
         dma_exit = dma_done ? 1 : 2;
     dma_hw_byte();
-    return dma_exit;
 }
 
 /* proto_arm_int 在关中断时调用。sync_rx_end / spi_flow_rx_unsent 在 Flash，不能再调。 */
@@ -251,7 +246,6 @@ static void err_off(u16 seq)
     reply_err(seq, b, 5);
 }
 
-AT_SPI
 static u8 xfer_flags(void)
 {
     u8 f = flags;
@@ -544,370 +538,6 @@ static u8 dma_take_exit(void)
     dma_exit = 0;
     GLOBAL_INT_RESTORE();
     return exit;
-}
-
-/*--------------------- CS 上升沿快路 ---------------------
-   对端见 port_spi_slave.c 的 proto_fast_try / pt_fast_finish 调用点。
-   整段在 CS 上升沿中断的关中断区间里跑，只能用 SRAM/ROM：时基用主循环刷新的
-   pt_tick_ms（不调 co_tick_get），CRC 用 spi_crc16_sram（表在 SRAM bss）。
-   逻辑与主循环 on_status / on_xfer / on_blk_up / finish_dma 一一对应，回复走
-   spi_fs_reply（按请求命令记幂等、打日志标记、装 MISO 并拉 PHY_INT）。 */
-
-AT_SPI
-void pt_note_decode_ok(void)
-{
-    bad_n = 0;
-    if (c_ok != 0xFFFF)
-        c_ok++;
-}
-
-AT_SPI
-static void fast_status(u16 seq, const u8 *pl, u16 len)
-{
-    u8 b[SPI_STATUS_LEN];
-    u8 fl;
-    u32 up;
-
-    if (len > 1) {
-        u8 e = SPI_ERR_BAD_LEN;
-        spi_fs_reply(SPI_CMD_STATUS, SPI_CMD_ERR, seq, &e, 1);
-        return;
-    }
-    sync_rx_end();
-    fl = xfer_flags();
-    memset(b, 0, sizeof b);
-    b[0] = SPI_VERSION;
-    b[1] = fl;
-    b[2] = modem_state;
-    spi_put_be32(b + 3, uart_baud);
-    spi_put_be16(b + 7, spi_flow_rx_used(&flow));
-    spi_put_be16(b + 9, spi_flow_rx_unsent(&flow));
-    spi_put_be16(b + 11, PT_RX_CAP);
-    spi_put_be16(b + 13, tx_used());
-    spi_put_be16(b + 15, PT_TX_CAP);
-    spi_put_be16(b + 17, c_ok);
-    spi_put_be16(b + 19, c_size);
-    spi_put_be16(b + 21, c_crc);
-    spi_put_be16(b + 23, c_fmt);
-    spi_put_be16(b + 25, c_rx_drop);
-    spi_put_be16(b + 27, c_uart);
-    spi_put_be16(b + 29, c_blk_ok);
-    spi_put_be16(b + 31, c_blk_fail);
-    spi_put_be16(b + 33, c_rewind);
-    spi_put_be16(b + 35, c_hs_fail);
-    spi_put_be32(b + 37, (u32)PT_FW_BUILD);
-    spi_put_be16(b + 44, c_spi_reset);
-    spi_put_be16(b + 46, c_blk_abort);
-    up = pt_tick_ms / 1000;
-    if (up > 0xFFFFFF)
-        up = 0xFFFFFF;
-    b[41] = (u8)(up >> 16);
-    b[42] = (u8)(up >> 8);
-    b[43] = (u8)up;
-    if (len == 1 && (pl[0] & 1))
-        flags = (u8)(flags & (u8)~(SPI_FL_RX_OVF | SPI_FL_UART_ERR));
-    spi_fs_reply(SPI_CMD_STATUS, (u8)(SPI_CMD_STATUS | SPI_CMD_RSP), seq, b, SPI_STATUS_LEN);
-}
-
-AT_SPI
-static void fast_xfer(u16 seq, const u8 *pl, u16 len)
-{
-    uint16_t tx_off, rx_ack, dlen, skip, take;
-    const uint8_t *pld;
-    uint8_t err = SPI_ERR_PARAM;
-    int is_short = 0;
-    int rewind = 0;
-    u8 out[SPI_PAYLOAD_MAX];
-    u16 nsend;
-    u16 unsent;
-
-    if (spi_xfer_parse(pl, len, &tx_off, &rx_ack, &pld, &dlen, &err) != 0) {
-        u8 e = err;
-        spi_fs_reply(SPI_CMD_XFER, SPI_CMD_ERR, seq, &e, 1);
-        return;
-    }
-    sync_rx_end();
-    {
-        u16 old_base = flow.rx_base;
-        if (spi_flow_rx_ack(&flow, rx_ack, &rewind) != 0) {
-            u8 b[5];
-            b[0] = SPI_ERR_OFFSET;
-            spi_put_be16(b + 1, flow.tx_expect);
-            spi_put_be16(b + 3, flow.rx_base);
-            spi_fs_reply(SPI_CMD_XFER, SPI_CMD_ERR, seq, b, 5);
-            return;
-        }
-        rx_drop_prefix(old_base);
-    }
-    if (rewind)
-        c_rewind = (u16)(c_rewind + 1);
-    if (!dma_on) {
-        spi_flow_tx_plan(&flow, tx_off, dlen, tx_free(), &skip, &take, &is_short);
-        if (take)
-            tx_put(pld + skip, take);
-        spi_flow_tx_commit(&flow, take);
-    } else if (dlen) {
-        is_short = 1;
-    }
-    sync_rx_end();
-    unsent = spi_flow_rx_unsent(&flow);
-    nsend = unsent > SPI_XFER_RX_MAX ? SPI_XFER_RX_MAX : unsent;
-    out[0] = xfer_flags();
-    if (is_short)
-        out[0] = (u8)(out[0] | SPI_FL_TX_SHORT);
-    if (rewind)
-        out[0] = (u8)(out[0] | SPI_FL_RX_REWIND);
-    spi_put_be16(out + 1, flow.tx_expect);
-    spi_put_be16(out + 3, flow.rx_next);
-    {
-        u16 i;
-        u16 idx = (u16)(rx_r + (u16)(flow.rx_next - flow.rx_base));
-        for (i = 0; i < nsend; i++)
-            out[7 + i] = rx_mem[(idx + i) & PT_RX_MASK];
-    }
-    spi_flow_rx_emit(&flow, nsend, nsend ? 1 : 0);
-    spi_put_be16(out + 5, spi_flow_rx_unsent(&flow));
-    spi_fs_reply(SPI_CMD_XFER, (u8)(SPI_CMD_XFER | SPI_CMD_RSP), seq, out,
-                 (u16)(SPI_XFER_RX_HDR + nsend));
-}
-
-AT_SPI
-static u8 fast_blk_up(u16 seq, const u8 *pl, u16 len)
-{
-    u8 sub, id;
-    u16 tx_off, blen, crc;
-    u16 space;
-    u8 b[9];
-
-    if (len < 1) {
-        u8 e = SPI_ERR_BAD_LEN;
-        spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, &e, 1);
-        return 1;
-    }
-    sub = pl[0];
-    if (sub == SPI_BLK_GO) {
-        u8 e[3];
-
-        if (len < 2) {
-            e[0] = SPI_ERR_BAD_LEN;
-            spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 1);
-            return 1;
-        }
-        id = pl[1];
-        if (!armed || id != arm_id) {
-            e[0] = SPI_ERR_BLK;
-            e[1] = id;
-            spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 2);
-            return 1;
-        }
-        if (go_up_on && seq == go_up_seq)
-            return 1;
-        if (dma_on || tx_free() < arm_len) {
-            e[0] = SPI_ERR_BUSY;
-            spi_put_be16(e + 1, tx_free());
-            spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 3);
-            return 1;
-        }
-        go_up_on = 1;
-        go_up_seq = seq;
-        dma_id = id;
-        dma_len = arm_len;
-        dma_crc = arm_crc;
-        dma_seq = seq;
-        dma_dir = 1;
-        dma_hold = arm_len;
-        dma_gen = ring_gen;
-        dma_ptr = tx_bounce;
-        dma_t0 = pt_tick_ms;
-        dma_kick(dma_ptr, dma_len, 1);
-        return 1;
-    }
-    if (sub == SPI_BLK_ARMGO) {
-        u8 e[5];
-
-        if (len < 8) {
-            e[0] = SPI_ERR_BAD_LEN;
-            spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 1);
-            return 1;
-        }
-        if (go_up_on && seq == go_up_seq)
-            return 1;
-        id = pl[1];
-        tx_off = spi_get_be16(pl + 2);
-        blen = spi_get_be16(pl + 4);
-        crc = spi_get_be16(pl + 6);
-        if (blen == 0 || blen > SPI_BLK_MAX) {
-            e[0] = SPI_ERR_TOO_BIG;
-            spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 1);
-            return 1;
-        }
-        if (tx_off != flow.tx_expect) {
-            e[0] = SPI_ERR_OFFSET;
-            spi_put_be16(e + 1, flow.tx_expect);
-            spi_put_be16(e + 3, flow.rx_base);
-            spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 5);
-            return 1;
-        }
-        if (dma_on || tx_free() < blen) {
-            e[0] = SPI_ERR_BUSY;
-            spi_put_be16(e + 1, tx_free());
-            spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 3);
-            return 1;
-        }
-        armed = 1;
-        arm_id = id;
-        arm_len = blen;
-        arm_crc = crc;
-        go_up_on = 1;
-        go_up_seq = seq;
-        dma_id = id;
-        dma_len = blen;
-        dma_crc = crc;
-        dma_seq = seq;
-        dma_dir = 1;
-        dma_hold = blen;
-        dma_gen = ring_gen;
-        dma_ptr = tx_bounce;
-        dma_t0 = pt_tick_ms;
-        dma_kick(dma_ptr, dma_len, 1);
-        return 1;
-    }
-    if (sub != SPI_BLK_ARM || len < 8) {
-        u8 e = SPI_ERR_BAD_LEN;
-        spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, &e, 1);
-        return 1;
-    }
-    id = pl[1];
-    tx_off = spi_get_be16(pl + 2);
-    blen = spi_get_be16(pl + 4);
-    crc = spi_get_be16(pl + 6);
-    if (blen == 0 || blen > SPI_BLK_MAX) {
-        u8 e = SPI_ERR_TOO_BIG;
-        spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, &e, 1);
-        return 1;
-    }
-    if (tx_off != flow.tx_expect) {
-        u8 e[5];
-        e[0] = SPI_ERR_OFFSET;
-        spi_put_be16(e + 1, flow.tx_expect);
-        spi_put_be16(e + 3, flow.rx_base);
-        spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 5);
-        return 1;
-    }
-    space = tx_free();
-    if (dma_on || blen > space) {
-        u8 e[3];
-        e[0] = SPI_ERR_BUSY;
-        spi_put_be16(e + 1, space);
-        spi_fs_reply(SPI_CMD_BLK_UP, SPI_CMD_ERR, seq, e, 3);
-        return 1;
-    }
-    armed = 1;
-    arm_id = id;
-    arm_len = blen;
-    arm_crc = crc;
-    b[0] = SPI_BLK_PHASE_ARM;
-    b[1] = SPI_BLK_ST_OK;
-    b[2] = id;
-    spi_put_be16(b + 3, blen);
-    spi_put_be16(b + 5, flow.tx_expect);
-    b[7] = prev_id;
-    b[8] = prev_st;
-    spi_fs_reply(SPI_CMD_BLK_UP, (u8)(SPI_CMD_BLK_UP | SPI_CMD_RSP), seq, b, 9);
-    return 1;
-}
-
-AT_SPI
-u8 pt_fast_frame(u8 cmd, u16 seq, const u8 *pl, u16 len)
-{
-    if (cmd == SPI_CMD_STATUS) {
-        if (flow_busy)
-            return 0;
-        fast_status(seq, pl, len);
-        return 1;
-    }
-    if (cmd == SPI_CMD_XFER) {
-        if (flow_busy)
-            return 0;
-        fast_xfer(seq, pl, len);
-        return 1;
-    }
-    if (cmd == SPI_CMD_BLK_UP)
-        return fast_blk_up(seq, pl, len);
-    return 0;
-}
-
-/* 块在 CS 上升沿收尾（pt_dma_on_cs 已置 dma_exit 并 dma_hw_byte）。这里把结果
-   直接装进 MISO 并拉 PHY_INT，主机下一帧控制帧立刻能移出结果。
-   flow_busy 期间主循环正在折 rx 流：不消费 dma_exit，finish_dma 慢路会接手。 */
-AT_SPI
-void pt_fast_finish(u8 exit)
-{
-    u8 b[7];
-    u16 got;
-    u8 status;
-
-    if (flow_busy)
-        return;
-    dma_exit = 0;
-    if (exit == 2) {
-        c_blk_fail++;
-        if (c_blk_abort != 0xFFFF)
-            c_blk_abort++;
-        dma_hold = 0;
-        armed = 0;
-        b[0] = SPI_ERR_BLK;
-        spi_fs_reply_plain(SPI_CMD_ERR, dma_seq, b, 1);
-        return;
-    }
-    if (exit != 1)
-        return;
-    if (dma_dir == 1) {
-        /* FLUSH 把环清掉之后，这块不能再提交，否则偏移和指针会错开。 */
-        if (dma_gen != ring_gen) {
-            c_blk_fail++;
-            if (c_blk_abort != 0xFFFF)
-                c_blk_abort++;
-            dma_hold = 0;
-            armed = 0;
-            b[0] = SPI_ERR_BLK;
-            spi_fs_reply_plain(SPI_CMD_ERR, dma_seq, b, 1);
-            return;
-        }
-        got = spi_crc16_sram(0xFFFF, tx_bounce, dma_len);
-        if (got == dma_crc) {
-            tx_copy_wrap(tx_bounce, dma_len);
-            tx_w = (u16)(tx_commit + dma_len);
-            tx_commit = tx_w;
-            dma_hold = 0;
-            spi_flow_tx_commit(&flow, dma_len);
-            status = SPI_BLK_ST_OK;
-            c_blk_ok++;
-        } else {
-            dma_hold = 0;
-            status = SPI_BLK_ST_CRC;
-            c_blk_fail++;
-        }
-        b[0] = SPI_BLK_PHASE_RESULT;
-        b[1] = status;
-        b[2] = dma_id;
-        spi_put_be16(b + 3, dma_len);
-        spi_put_be16(b + 5, flow.tx_expect);
-        prev_id = dma_id;
-        prev_st = status;
-        spi_fs_reply(SPI_CMD_BLK_UP, (u8)(SPI_CMD_BLK_UP | SPI_CMD_RSP), dma_seq, b, 7);
-        armed = 0;
-        return;
-    }
-    spi_flow_rx_emit(&flow, dma_len, 1);
-    b[0] = SPI_BLK_PHASE_RESULT;
-    b[1] = SPI_BLK_ST_OK;
-    b[2] = dma_id;
-    spi_put_be16(b + 3, (u16)(flow.rx_next - dma_len));
-    spi_put_be16(b + 5, dma_len);
-    spi_fs_reply(SPI_CMD_BLK_DN, (u8)(SPI_CMD_BLK_DN | SPI_CMD_RSP), dma_seq, b, 7);
-    c_blk_ok++;
-    armed = 0;
 }
 
 static void result_up(u8 status)
@@ -1259,12 +889,27 @@ static void flush_rings(u8 bits)
         flow.rx_next = flow.rx_end;
     }
     if ((bits & SPI_FLUSH_ZERO) == SPI_FLUSH_ZERO) {
+        /* 停掉还在跑的块。dma_hw_byte 在 SRAM，这里已经关中断。 */
+        if (dma_on)
+            dma_hw_byte();
+        dma_on = 0;
+        dma_exit = 0;
+        dma_started = 0;
+        dma_done = 0;
+        dma_abort = 0;
+        go_up_on = 0;
+        go_dn_on = 0;
+        go_up_seq = 0;
+        go_dn_seq = 0;
+        prev_id = 0;
+        prev_st = SPI_BLK_ST_NONE;
         rx_r = rx_w = 0;
         tx_w = tx_commit = tx_uart = 0;
         ring_gen++;
         dma_hold = 0;
         armed = 0;
-        /* spi_flow_init 在 Flash，关中断时不能调用。 */
+        flags = (u8)(flags & (u8)~(SPI_FL_RX_OVF | SPI_FL_UART_ERR));
+        /* spi_flow_init 在 Flash，关中断时不能调用。幂等表也在 Flash，调用方清。 */
         flow.tx_expect = 0;
         flow.rx_base = 0;
         flow.rx_next = 0;
@@ -1276,10 +921,22 @@ static void flush_rings(u8 bits)
     GLOBAL_INT_RESTORE();
 }
 
+static void put_fw_info(u8 *p)
+{
+    u32 remain;
+
+    p[0] = SPI_VERSION;
+    p[1] = (u8)(PT_FW_DIRTY ? 1 : 0);
+    spi_put_be32(p + 2, (u32)PT_FW_BUILD);
+    spi_put_be32(p + 6, (u32)PT_BUILD_UNIX);
+    remain = (u32)&__sram_size - (u32)&__comm_size - (u32)&__bss_size;
+    spi_put_be32(p + 10, remain);
+}
+
 static void on_ctrl(const spi_frame_t *in)
 {
     u8 sub;
-    u8 b[8];
+    u8 b[32];
     u32 baud;
 
     if (in->len < 1) {
@@ -1326,19 +983,33 @@ static void on_ctrl(const spi_frame_t *in)
     }
     if (sub == SPI_CTRL_FLUSH) {
         u8 bits;
+        u32 sid;
+        int fresh;
         if (in->len < 2) {
             err_code(in->seq, SPI_ERR_BAD_LEN);
             return;
         }
         bits = in->data[1];
+        sid = spi_flush_session_id(in->data, in->len);
+        fresh = spi_session_is_new(spi_slave_session(), sid);
+        /* 新会话一律归零，不看主机有没有把 bit2 带齐。 */
+        if (fresh)
+            bits = (u8)(SPI_FLUSH_TX | SPI_FLUSH_RX | SPI_FLUSH_ZERO);
         if ((bits & SPI_FLUSH_ZERO) && (bits & (SPI_FLUSH_TX | SPI_FLUSH_RX)) != (SPI_FLUSH_TX | SPI_FLUSH_RX)) {
             err_code(in->seq, SPI_ERR_PARAM);
             return;
         }
         flush_rings(bits);
+        if (bits & SPI_FLUSH_ZERO)
+            spi_slave_idem_clear();
+        if (fresh)
+            spi_slave_session_set(sid);
         spi_put_be16(b + 2, flow.tx_expect);
         spi_put_be16(b + 4, flow.rx_base);
-        reply(SPI_CMD_CTRL, in->seq, b, 6);
+        spi_put_be16(b + 6, flow.rx_next);
+        put_fw_info(b + 8);
+        spi_put_be32(b + 22, sid);
+        reply(SPI_CMD_CTRL, in->seq, b, SPI_FLUSH_RSP_LEN);
         return;
     }
     if (sub == SPI_CTRL_HINT) {
@@ -1356,6 +1027,11 @@ static void on_ctrl(const spi_frame_t *in)
         c_rx_drop = c_uart = c_blk_ok = c_blk_fail = 0;
         c_rewind = c_hs_fail = c_spi_reset = c_blk_abort = 0;
         reply(SPI_CMD_CTRL, in->seq, b, 2);
+        return;
+    }
+    if (sub == SPI_CTRL_INFO) {
+        put_fw_info(b + 2);
+        reply(SPI_CMD_CTRL, in->seq, b, 16);
         return;
     }
     err_code(in->seq, SPI_ERR_PARAM);
@@ -1560,6 +1236,7 @@ void pt_init(void)
 {
     memset(&flow, 0, sizeof flow);
     rx_w = rx_r = 0;
+    uart_rx_bytes = 0;
     tx_w = tx_commit = tx_uart = 0;
     flags = 0;
     modem_state = 0;
@@ -1583,8 +1260,6 @@ void pt_init(void)
     dma_cnt_ok = 0;
     c_spi_reset = 0;
     c_blk_abort = 0;
-    pt_tick_ms = 0;
-    flow_busy = 0;
 }
 
 static void watch_cs(void)
@@ -1625,7 +1300,6 @@ void pt_poll(void)
 {
     u32 now;
 
-    pt_tick_ms = co_tick_get();
     watch_cs();
     dma_poll_cs();
     if (dma_on && !dma_started && (u32)(co_tick_get() - dma_t0) >= PT_DMA_START_MS)
@@ -1643,14 +1317,10 @@ void pt_poll(void)
     }
     if (baud_pending && hs_step < 10)
         baud_start();
-    /* handshake/baud_job 里的 pull_ok 会折 rx_base/rx_next/rx_end（多字段、开中断跑）。
-       窗口内 CS 中断快路不碰 rx 流：XFER/STATUS 留给主循环，块结果留给 finish_dma。 */
-    flow_busy = 1;
     if (baud_pending)
         baud_job();
     else
         handshake();
-    flow_busy = 0;
     uart_tx();
     /* dma_exit 还没被主循环收走时，MISO 上仍是预装的 BAD_FRAME，不能提前拉高。 */
     if (!dma_on && !dma_exit && pt_want_int())

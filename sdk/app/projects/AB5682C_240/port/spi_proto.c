@@ -173,6 +173,23 @@ int spi_off_cmp(uint16_t a, uint16_t b)
     return (int)(int16_t)(a - b);
 }
 
+int spi_seq_is_retry(uint16_t last, uint16_t seq)
+{
+    return last == seq;
+}
+
+uint32_t spi_flush_session_id(const uint8_t *data, uint16_t len)
+{
+    if (!data || len < SPI_FLUSH_REQ_LEN)
+        return 0;
+    return spi_get_be32(data + 2);
+}
+
+int spi_session_is_new(uint32_t current, uint32_t incoming)
+{
+    return incoming == 0 || incoming != current;
+}
+
 void spi_flow_init(spi_flow_t *f)
 {
     if (f)
