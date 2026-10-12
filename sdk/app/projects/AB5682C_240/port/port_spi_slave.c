@@ -372,7 +372,8 @@ static u8 fallback_frm[SPI_FRAME_SIZE];
 AT_SPI
 static void proto_arm_int(void)
 {
-    if (tx_cmd || pt_want_int())
+    /* 仅当本帧回复已在 tx[]、且当前不是 DMA。下行非空不能单独拉高。 */
+    if (tx_cmd && !pt_dma_active())
         PHY_INT_HIGH();
     else
         PHY_INT_LOW();

@@ -240,6 +240,7 @@ SECTIONS
         . = ALIGN(4);
         __disp_gui_end = .;
         *(.pt.txring)
+        *(.pt.rxring)
         __disp_all_end = .;
     } > disp
     ASSERT(__disp_all_end <= __disp_vma + 60K, "disp overflow: uplink ring")

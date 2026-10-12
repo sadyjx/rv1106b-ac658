@@ -2,8 +2,11 @@
 #include "port_spi_slave.h"
 #include "port_uart1.h"
 
-#define PT_RX_CAP       2048
+/* 下行环 8KB。SRAM 余量是主栈，不能把环放进 .bss。
+   与上行环一样放 .disp。DMA 只能稳妥打 SRAM，所以 BLK_DN 先抄进 dn_bounce。 */
+#define PT_RX_CAP       8192
 #define PT_RX_MASK      (PT_RX_CAP - 1)
+#define PT_DN_BOUNCE    2048
 /* 上行环 16KB。SRAM 余量是主栈（约 0xF64），再加大 BSS 会吃栈。
    环放 .disp（显示 RAM，CPU 可读写）。SPI1 只有一个 DMA 地址，
    主机一次 CS 把整块打完，不能在主循环里再踢第二段 DMA，所以
@@ -32,7 +35,8 @@ extern u32 __sram_size, __comm_size, __bss_size;
 AT_SPI
 static void dma_hw_byte(void);
 
-static u8  rx_mem[PT_RX_CAP];
+static u8  rx_mem[PT_RX_CAP] AT(.pt.rxring);
+static u8  dn_bounce[PT_DN_BOUNCE] __attribute__((aligned(4)));
 static u8  tx_bounce[PT_TX_BOUNCE] __attribute__((aligned(4)));
 static u8  tx_mem[PT_TX_CAP] AT(.pt.txring);
 static volatile u16 rx_w;
@@ -381,8 +385,8 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
     dma_cnt_ok = ((u16)SPI1DMACNT == len) ? 1 : 0;
     dma_started = 0;
     SPI1CON |= BIT(7);
-    /* 武装完成，主机可以发块。CS 下降后 pt_dma_on_cs 会把 PHY_INT 拉低。 */
-    PHY_INT_HIGH();
+    /* DMA 期间不是逐字节控制帧。INT 保持低，避免主机用控制帧去读 MISO。 */
+    PHY_INT_LOW();
     GLOBAL_INT_RESTORE();
 }
 
@@ -771,7 +775,7 @@ static void on_blk_up(const spi_frame_t *in)
 static void on_blk_dn(const spi_frame_t *in)
 {
     u8 sub, id;
-    u16 rx_ack, max_len, blen, contig;
+    u16 rx_ack, max_len, blen;
     int rewind = 0;
     u8 b[11];
     u16 idx;
@@ -813,8 +817,8 @@ static void on_blk_dn(const spi_frame_t *in)
         dma_ptr = dn_pad_mem;
         dma_kick(dma_ptr, (u16)(arm_len + 1), 0);
 #else
-        idx = (u16)(rx_r + (u16)(flow.rx_next - flow.rx_base));
-        dma_ptr = rx_mem + (idx & PT_RX_MASK);
+        (void)idx;
+        dma_ptr = dn_bounce;
         dma_kick(dma_ptr, arm_len, 0);
 #endif
         return;
@@ -845,9 +849,8 @@ static void on_blk_dn(const spi_frame_t *in)
     if (blen > max_len)
         blen = max_len;
     idx = (u16)(rx_r + (u16)(flow.rx_next - flow.rx_base));
-    contig = (u16)(PT_RX_CAP - (idx & PT_RX_MASK));
-    if (blen > contig)
-        blen = contig;
+    if (blen > (PT_DN_BOUNCE - 1))
+        blen = (u16)(PT_DN_BOUNCE - 1);
     if (blen == 0) {
         b[0] = SPI_BLK_PHASE_ARM;
         b[1] = SPI_BLK_ST_EMPTY;
@@ -860,10 +863,15 @@ static void on_blk_dn(const spi_frame_t *in)
         armed = 0;
         return;
     }
+    {
+        u16 i;
+        for (i = 0; i < blen; i++)
+            dn_bounce[i] = rx_mem[(u16)(idx + i) & PT_RX_MASK];
+    }
     armed = 1;
     arm_id = id;
     arm_len = blen;
-    arm_crc = spi_crc16(rx_mem + (idx & PT_RX_MASK), blen);
+    arm_crc = spi_crc16(dn_bounce, blen);
     b[0] = SPI_BLK_PHASE_ARM;
     b[1] = SPI_BLK_ST_OK;
     b[2] = id;
@@ -1322,9 +1330,7 @@ void pt_poll(void)
     else
         handshake();
     uart_tx();
-    /* dma_exit 还没被主循环收走时，MISO 上仍是预装的 BAD_FRAME，不能提前拉高。 */
-    if (!dma_on && !dma_exit && pt_want_int())
-        PHY_INT_HIGH();
+    /* 下行非空不再单独拉高 PHY_INT。只有装好控制帧回复才拉高。 */
     if (reset_req) {
         WDT_RST();
     }
