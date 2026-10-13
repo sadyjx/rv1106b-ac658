@@ -115,6 +115,10 @@ uint32_t spi_get_be32(const uint8_t *p);
 
 int spi_frame_encode(const spi_frame_t *in, uint8_t out[SPI_FRAME_SIZE]);
 int spi_frame_decode(const uint8_t in[SPI_FRAME_SIZE], spi_frame_t *out);
+/* 与上面两函数字节级一致，CRC 用 SRAM 表。中断快路只能调这两份。 */
+int spi_frame_encode_sram(uint8_t cmd, uint16_t seq, const uint8_t *data, uint16_t len,
+                          uint8_t out[SPI_FRAME_SIZE]);
+int spi_frame_decode_sram(const uint8_t in[SPI_FRAME_SIZE], spi_frame_t *out);
 
 int  spi_off_cmp(uint16_t a, uint16_t b);
 /* 停等：序号等于上一帧才是重发。不比较大小，回绕自然变成新帧。 */

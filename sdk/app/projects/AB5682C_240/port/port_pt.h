@@ -23,6 +23,9 @@ void pt_init(void);
 void pt_note_decode(int dec);
 void pt_poll(void);
 void pt_on_frame(const spi_frame_t *in);
+/* BLK_DN 整段在 SRAM。CS 上升沿快路和主循环 drain 都走这里，不要两处各写一份。 */
+void pt_fast_blk_dn(const spi_frame_t *in);
+void pt_fast_note_decode(int dec);
 
 void pt_uart_rx(const u8 *buf, u16 len);
 u32  pt_uart_rx_bytes(void);

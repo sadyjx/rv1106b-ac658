@@ -168,6 +168,63 @@ int spi_frame_decode(const uint8_t in[SPI_FRAME_SIZE], spi_frame_t *out)
     return SPI_DEC_OK;
 }
 
+/* 不调用 memset/memcpy：那些符号不保证在 SRAM。快路只写要发出的字节。 */
+SPI_SRAM_FN
+int spi_frame_encode_sram(uint8_t cmd, uint16_t seq, const uint8_t *data, uint16_t len,
+                          uint8_t out[SPI_FRAME_SIZE])
+{
+    uint16_t i;
+    uint16_t crc;
+
+    if (!out || len > SPI_PAYLOAD_MAX)
+        return -1;
+    for (i = 0; i < SPI_FRAME_SIZE; i++)
+        out[i] = 0;
+    out[0] = SPI_MAGIC0;
+    out[1] = SPI_MAGIC1;
+    out[2] = SPI_VERSION;
+    out[3] = cmd;
+    spi_put_be16(out + 4, seq);
+    spi_put_be16(out + 6, len);
+    if (len && data) {
+        for (i = 0; i < len; i++)
+            out[SPI_HEADER_SIZE + i] = data[i];
+    }
+    crc = spi_crc16_sram(0xFFFF, out, (uint16_t)(SPI_FRAME_SIZE - 2));
+    spi_put_be16(out + (SPI_FRAME_SIZE - 2), crc);
+    return 0;
+}
+
+SPI_SRAM_FN
+int spi_frame_decode_sram(const uint8_t in[SPI_FRAME_SIZE], spi_frame_t *out)
+{
+    uint16_t len;
+    uint16_t expect;
+    uint16_t got;
+    uint16_t i;
+
+    if (!in || !out)
+        return SPI_DEC_MAGIC;
+    if (in[0] != SPI_MAGIC0 || in[1] != SPI_MAGIC1)
+        return SPI_DEC_MAGIC;
+    if (in[2] != SPI_VERSION)
+        return SPI_DEC_VER;
+    len = spi_get_be16(in + 6);
+    if (len > SPI_PAYLOAD_MAX)
+        return SPI_DEC_LEN;
+    expect = spi_crc16_sram(0xFFFF, in, (uint16_t)(SPI_FRAME_SIZE - 2));
+    got = spi_get_be16(in + (SPI_FRAME_SIZE - 2));
+    if (expect != got)
+        return SPI_DEC_CRC;
+    out->version = in[2];
+    out->cmd = in[3];
+    out->seq = spi_get_be16(in + 4);
+    out->len = len;
+    for (i = 0; i < len; i++)
+        out->data[i] = in[SPI_HEADER_SIZE + i];
+    return SPI_DEC_OK;
+}
+
 int spi_off_cmp(uint16_t a, uint16_t b)
 {
     return (int)(int16_t)(a - b);
@@ -253,6 +310,7 @@ int spi_flow_rx_ack(spi_flow_t *f, uint16_t rx_ack, int *rewind)
     return 0;
 }
 
+SPI_SRAM_FN
 void spi_flow_rx_restart(spi_flow_t *f, uint16_t at)
 {
     if (f)

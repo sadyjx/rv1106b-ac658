@@ -47,6 +47,18 @@ static void test_crc_and_frame(void)
     expect(raw[2] == 2, "version byte is 2");
     expect(spi_frame_decode(raw, &out) == SPI_DEC_OK, "decode v2");
     expect(out.seq == 0x1234 && out.cmd == SPI_CMD_PING, "seq and cmd");
+    {
+        uint8_t raw_s[SPI_FRAME_SIZE];
+        spi_frame_t out_s;
+        expect(spi_frame_encode_sram(frame.cmd, frame.seq, frame.data, frame.len, raw_s) == 0,
+               "encode sram");
+        expect(memcmp(raw, raw_s, SPI_FRAME_SIZE) == 0, "sram encode matches");
+        expect(spi_frame_decode_sram(raw, &out_s) == SPI_DEC_OK, "decode sram");
+        expect(out_s.seq == 0x1234 && out_s.cmd == SPI_CMD_PING && out_s.data[0] == 0x11,
+               "sram decode fields");
+        raw_s[10] ^= 0xFF;
+        expect(spi_frame_decode_sram(raw_s, &out_s) == SPI_DEC_CRC, "sram decode crc");
+    }
     raw[2] = 1;
     expect(spi_frame_decode(raw, &out) == SPI_DEC_VER, "v1 frame rejected");
 }

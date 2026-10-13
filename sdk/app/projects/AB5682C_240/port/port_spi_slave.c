@@ -317,13 +317,15 @@ void spi_slave_test(void)
 #define AT_SPI __attribute__((section(".com_text.spi"), noinline))
 
 /*
- * 中断只收发字节（proto_rx_byte / proto_commit，放在 .com_text.isr）。
- * 校验、命令、MQTT 都在主循环 spi_slave_drain() 里做。
+ * 中断收发字节（proto_rx_byte / proto_commit，放在 .com_text.isr）。
+ * STATUS/XFER/BLK_UP/CTRL 仍在主循环 spi_slave_drain() 里做。
+ * BLK_DN 在 CS 上升沿的 SRAM 快路里做完：环顶满时主循环会被 UART 拖住，
+ * ARM 回复若等 drain，主机的 GO 已经超时发出。
  * 以前 proto_svc / proto_finish 在 Flash，中断一调用就 Halt（IRQ in Flash）。
  * 关中断之后仍在 Flash 里取指会 Halt（GIE-DIS in Flash）。因此凡是
  * GLOBAL_INT_DISABLE 到 GLOBAL_INT_RESTORE 之间要执行的代码，都放在
- * .com_text.spi，并且在恢复中断之后才返回 Flash。
- * 回复装进 tx[] 之后拉 PHY_INT，主机应等这根线再开下一帧。
+ * .com_text.spi，并且在恢复中断之后才返回 Flash。快路本身也整段在 SRAM。
+ * 回复装进 tx[] 之后拉 PHY_INT，主机应等这根线再开下一帧。DMA 武装期间 INT 保持低。
  */
 #define DOWN_SLOTS  2
 #define DOWN_BYTES  54
@@ -368,6 +370,10 @@ static volatile u8 img_abort;
 
 /* 块异常或外设重置时预装的 0xFF BAD_FRAME。init 里编码，ISR 里只拷贝。 */
 static u8 fallback_frm[SPI_FRAME_SIZE];
+/* 快路认领到的那一帧。fast_busy 挡住重入，所以不用栈上再放一份。 */
+static u8 fast_frm[SPI_FRAME_SIZE];
+static spi_frame_t fast_in;
+static volatile u8 fast_busy;
 
 AT_SPI
 static void proto_arm_int(void)
@@ -443,6 +449,18 @@ static void crit_tx_install(const u8 *src, u8 cmd)
 }
 
 AT_SPI
+void spi_slave_reply_fast(u8 wire_cmd, u16 seq, const u8 *data, u16 len)
+{
+    u8 tmp[SPI_FRAME_SIZE];
+
+    if (len > SPI_PAYLOAD_MAX)
+        len = SPI_PAYLOAD_MAX;
+    if (spi_frame_encode_sram(wire_cmd, seq, data, len, tmp) != 0)
+        return;
+    crit_tx_install(tmp, wire_cmd);
+}
+
+AT_SPI
 static void crit_drop(void)
 {
     GLOBAL_INT_DISABLE();
@@ -479,6 +497,130 @@ static void last_capture(u16 seq)
     last_on = 1;
     spi_byte_irq_unmask(spi_ie);
     GLOBAL_INT_RESTORE();
+}
+
+AT_SPI
+static void fast_note_seq(u16 seq)
+{
+    if (!(last_on && last_seq == seq))
+        last_capture(seq);
+}
+
+AT_SPI
+static void fast_bad(u8 reason, u16 seq)
+{
+    u8 b[12];
+    u32 v;
+
+    b[0] = SPI_ERR_BAD_FRAME;
+    b[1] = reason;
+    b[2] = 0;
+    b[3] = SPI_FRAME_SIZE;
+    v = st_short;
+    if (v > 0xFFFF)
+        v = 0xFFFF;
+    b[4] = (u8)(v >> 8);
+    b[5] = (u8)v;
+    v = st_crc;
+    if (v > 0xFFFF)
+        v = 0xFFFF;
+    b[6] = (u8)(v >> 8);
+    b[7] = (u8)v;
+    v = st_fmt;
+    if (v > 0xFFFF)
+        v = 0xFFFF;
+    b[8] = (u8)(v >> 8);
+    b[9] = (u8)v;
+    v = st_drop;
+    if (v > 0xFFFF)
+        v = 0xFFFF;
+    b[10] = (u8)(v >> 8);
+    b[11] = (u8)v;
+    spi_slave_reply_fast(SPI_CMD_ERR, seq, b, 12);
+    fast_note_seq(seq);
+}
+
+/* 调用方已经把这一帧从双缓冲拿出来，并且 fast_busy=1。GIE 是开的。 */
+AT_SPI
+static void fast_dispatch(const u8 *frm)
+{
+    int dec;
+    u8 reason;
+    u16 seq;
+
+    dec = spi_frame_decode_sram(frm, &fast_in);
+    if (dec != SPI_DEC_OK) {
+        if (dec == SPI_DEC_CRC) {
+            st_crc++;
+            reason = 2;
+        } else {
+            st_fmt++;
+            reason = 3;
+        }
+        seq = 0;
+        if (frm[0] == SPI_MAGIC0 && frm[1] == SPI_MAGIC1 && frm[2] == SPI_VERSION)
+            seq = spi_get_be16(frm + 4);
+        pt_fast_note_decode(dec);
+        log_cmd = 0;
+        log_seq = seq;
+        log_len = SPI_FRAME_SIZE;
+        log_err = reason;
+        log_pend = 1;
+        fast_bad(reason, seq);
+        return;
+    }
+    if (last_on && last_seq == fast_in.seq) {
+        crit_tx_install(last_rep, last_rep[3]);
+        return;
+    }
+    pt_fast_note_decode(SPI_DEC_OK);
+    pt_fast_blk_dn(&fast_in);
+    fast_note_seq(fast_in.seq);
+}
+
+/* 只认领完整的 BLK_DN。其它命令留给 drain。返回 1 表示本帧已独占。 */
+AT_SPI
+static u8 fast_take_blk(void)
+{
+    u32 spi_ie;
+    u8 idx;
+    u16 i;
+
+    spi_ie = spi_byte_irq_mask();
+    GLOBAL_INT_DISABLE();
+    if (fast_busy || pt_dma_active() || !rx_ready || rx_ready_n != SPI_FRAME_SIZE) {
+        GLOBAL_INT_RESTORE();
+        spi_byte_irq_unmask(spi_ie);
+        return 0;
+    }
+    idx = rx_ready_idx;
+    if (rx_q[idx][3] != SPI_CMD_BLK_DN) {
+        GLOBAL_INT_RESTORE();
+        spi_byte_irq_unmask(spi_ie);
+        return 0;
+    }
+    for (i = 0; i < SPI_FRAME_SIZE; i++)
+        fast_frm[i] = rx_q[idx][i];
+    rx_ready = 0;
+    fast_busy = 1;
+    GLOBAL_INT_RESTORE();
+    spi_byte_irq_unmask(spi_ie);
+    return 1;
+}
+
+AT_SPI
+static void spi_slave_fast_blk_dn(void)
+{
+    u8 n;
+
+    for (n = 0; n < 2; n++) {
+        if (fast_busy || pt_dma_active() || !rx_ready)
+            return;
+        if (!fast_take_blk())
+            return;
+        fast_dispatch(fast_frm);
+        fast_busy = 0;
+    }
 }
 
 void spi_slave_idem_clear(void)
@@ -829,6 +971,8 @@ static void spi_cs_rise_isr(void)
         proto_commit();
     spi_byte_irq_unmask(spi_ie);
     GLOBAL_INT_RESTORE();
+    if (rx_ready)
+        spi_slave_fast_blk_dn();
 }
 
 AT(.com_text.isr) FIQ
@@ -853,6 +997,8 @@ void spi_slave_isr(void)
     }
     if (!(SPI1CON & BIT(16))) {
         spi_byte_irq_unmask(spi_ie);
+        if (rx_ready)
+            spi_slave_fast_blk_dn();
         return;
     }
     GLOBAL_INT_DISABLE();
@@ -861,6 +1007,8 @@ void spi_slave_isr(void)
         proto_commit();
     GLOBAL_INT_RESTORE();
     spi_byte_irq_unmask(spi_ie);
+    if (rx_ready)
+        spi_slave_fast_blk_dn();
 }
 
 void spi_slave_init(void)
@@ -883,7 +1031,9 @@ void spi_slave_init(void)
 
     SPI1CON = BIT(4) | BIT(1) | BIT(0);
 
+    spi_crc16_sram_init();
     pt_init();
+    fast_busy = 0;
     rx_n = 0;
     rx_fill = 0;
     rx_ready = 0;
@@ -955,6 +1105,8 @@ u16 spi_slave_drain(void)
     u16 copy;
     u8 idx;
 
+    /* ISR 没赶上的 BLK_DN 不要排在 UART 后面。 */
+    spi_slave_fast_blk_dn();
     pt_poll();
     if (!PHY_RST_IS_HIGH()) {
         printf("PHY_RST low, soft reset\r\n");
@@ -962,6 +1114,7 @@ u16 spi_slave_drain(void)
             WDT_RST();
         }
     }
+    spi_slave_fast_blk_dn();
     if (!crit_peek_rx(&idx, &n)) {
         if (rx_lost) {
             rx_lost = 0;

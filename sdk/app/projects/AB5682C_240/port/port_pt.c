@@ -72,6 +72,8 @@ static u16 dma_crc;
 static u16 dma_seq;
 static u8 *dma_ptr;
 static u32 dma_t0;
+/* 1：GO 在快路里武装了 DMA，时基还没盖上。盖上之前不能用旧的 dma_t0 判超时。 */
+static volatile u8 dma_t0_pend;
 static u8  armed;
 static u8  arm_id;
 static u16 arm_len;
@@ -139,11 +141,13 @@ static void tx_copy_wrap(const u8 *p, u16 n)
     memcpy(tx_mem, p + tail, (size_t)(n - tail));
 }
 
+AT_SPI
 static void sync_rx_end(void)
 {
     flow.rx_end = (u16)(flow.rx_base + (u16)(rx_w - rx_r));
 }
 
+AT_SPI
 static void rx_drop_prefix(u16 old_base)
 {
     u16 n = (u16)(flow.rx_base - old_base);
@@ -579,8 +583,11 @@ static void finish_dma(void)
         return;
     }
     if (exit == 0) {
-        /* CS 还没按「先下降再上升」结束。没到总超时就继续等，避免提前拆掉 DMA。 */
-        if (!dma_on || (u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
+        /* CS 还没按「先下降再上升」结束。没到总超时就继续等，避免提前拆掉 DMA。
+           快路 GO 还没盖上时基时，旧的 dma_t0 不能拿来判这一块。 */
+        if (dma_t0_pend || !dma_on || (u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
+            return;
+        if (dma_t0_pend || !dma_on)
             return;
         dma_timeout_exit();
         exit = dma_take_exit();
@@ -676,6 +683,7 @@ static void on_blk_up(const spi_frame_t *in)
         dma_gen = ring_gen;
         dma_ptr = tx_bounce;
         dma_t0 = co_tick_get();
+        dma_t0_pend = 0;
         dma_kick(dma_ptr, dma_len, 1);
         return;
     }
@@ -724,6 +732,7 @@ static void on_blk_up(const spi_frame_t *in)
         dma_gen = ring_gen;
         dma_ptr = tx_bounce;
         dma_t0 = co_tick_get();
+        dma_t0_pend = 0;
         dma_kick(dma_ptr, dma_len, 1);
         return;
     }
@@ -772,22 +781,56 @@ static void on_blk_up(const spi_frame_t *in)
     reply(SPI_CMD_BLK_UP, in->seq, b, 9);
 }
 
-static void on_blk_dn(const spi_frame_t *in)
+AT_SPI
+static void dn_reply(u8 wire, u16 seq, const u8 *data, u16 len)
+{
+    spi_slave_reply_fast(wire, seq, data, len);
+}
+
+AT_SPI
+static void dn_err(u16 seq, const u8 *data, u16 len)
+{
+    dn_reply(SPI_CMD_ERR, seq, data, len);
+}
+
+AT_SPI
+static void dn_err_code(u16 seq, u8 code)
+{
+    dn_err(seq, &code, 1);
+}
+
+AT_SPI
+static void dn_err_off(u16 seq)
+{
+    u8 b[5];
+
+    b[0] = SPI_ERR_OFFSET;
+    spi_put_be16(b + 1, flow.tx_expect);
+    spi_put_be16(b + 3, flow.rx_base);
+    dn_err(seq, b, 5);
+}
+
+/* CS 快路和 drain 共用。不能调用 Flash 上的 reply/err_code/spi_crc16/co_tick_get。 */
+AT_SPI
+void pt_fast_blk_dn(const spi_frame_t *in)
 {
     u8 sub, id;
     u16 rx_ack, max_len, blen;
     int rewind = 0;
     u8 b[11];
     u16 idx;
+    u16 i;
 
+    if (!in)
+        return;
     if (in->len < 1) {
-        err_code(in->seq, SPI_ERR_BAD_LEN);
+        dn_err_code(in->seq, SPI_ERR_BAD_LEN);
         return;
     }
     sub = in->data[0];
     if (sub == SPI_BLK_GO) {
         if (in->len < 2) {
-            err_code(in->seq, SPI_ERR_BAD_LEN);
+            dn_err_code(in->seq, SPI_ERR_BAD_LEN);
             return;
         }
         id = in->data[1];
@@ -795,7 +838,7 @@ static void on_blk_dn(const spi_frame_t *in)
             u8 e[2];
             e[0] = SPI_ERR_BLK;
             e[1] = id;
-            reply_err(in->seq, e, 2);
+            dn_err(in->seq, e, 2);
             return;
         }
         if (go_dn_on && in->seq == go_dn_seq)
@@ -806,14 +849,12 @@ static void on_blk_dn(const spi_frame_t *in)
         dma_len = arm_len;
         dma_seq = in->seq;
         dma_dir = 2;
-        dma_t0 = co_tick_get();
+        /* co_tick_get 在 Flash。先挡住用旧时基的超时，主循环再盖上 dma_t0。 */
+        dma_t0_pend = 1;
 #if PT_BLK_DN_PAD
         dn_pad_mem[0] = 0xA5;
-        {
-            u16 i;
-            for (i = 0; i < arm_len; i++)
-                dn_pad_mem[1 + i] = rx_mem[(rx_r + (u16)(flow.rx_next - flow.rx_base) + i) & PT_RX_MASK];
-        }
+        for (i = 0; i < arm_len; i++)
+            dn_pad_mem[1 + i] = rx_mem[(rx_r + (u16)(flow.rx_next - flow.rx_base) + i) & PT_RX_MASK];
         dma_ptr = dn_pad_mem;
         dma_kick(dma_ptr, (u16)(arm_len + 1), 0);
 #else
@@ -824,21 +865,21 @@ static void on_blk_dn(const spi_frame_t *in)
         return;
     }
     if (sub != SPI_BLK_ARM || in->len < 6) {
-        err_code(in->seq, SPI_ERR_BAD_LEN);
+        dn_err_code(in->seq, SPI_ERR_BAD_LEN);
         return;
     }
     id = in->data[1];
     rx_ack = spi_get_be16(in->data + 2);
     max_len = spi_get_be16(in->data + 4);
     if (max_len == 0 || max_len > SPI_BLK_MAX) {
-        err_code(in->seq, SPI_ERR_TOO_BIG);
+        dn_err_code(in->seq, SPI_ERR_TOO_BIG);
         return;
     }
     sync_rx_end();
     {
         u16 old_base = flow.rx_base;
         if (spi_flow_rx_ack(&flow, rx_ack, &rewind) != 0) {
-            err_off(in->seq);
+            dn_err_off(in->seq);
             return;
         }
         rx_drop_prefix(old_base);
@@ -859,19 +900,16 @@ static void on_blk_dn(const spi_frame_t *in)
         spi_put_be16(b + 5, 0);
         spi_put_be16(b + 7, 0);
         spi_put_be16(b + 9, 0);
-        reply(SPI_CMD_BLK_DN, in->seq, b, 11);
+        dn_reply((u8)(SPI_CMD_BLK_DN | SPI_CMD_RSP), in->seq, b, 11);
         armed = 0;
         return;
     }
-    {
-        u16 i;
-        for (i = 0; i < blen; i++)
-            dn_bounce[i] = rx_mem[(u16)(idx + i) & PT_RX_MASK];
-    }
+    for (i = 0; i < blen; i++)
+        dn_bounce[i] = rx_mem[(u16)(idx + i) & PT_RX_MASK];
     armed = 1;
     arm_id = id;
     arm_len = blen;
-    arm_crc = spi_crc16(dn_bounce, blen);
+    arm_crc = spi_crc16_sram(0xFFFF, dn_bounce, blen);
     b[0] = SPI_BLK_PHASE_ARM;
     b[1] = SPI_BLK_ST_OK;
     b[2] = id;
@@ -879,7 +917,7 @@ static void on_blk_dn(const spi_frame_t *in)
     spi_put_be16(b + 5, blen);
     spi_put_be16(b + 7, arm_crc);
     spi_put_be16(b + 9, (u16)(spi_flow_rx_unsent(&flow) - blen));
-    reply(SPI_CMD_BLK_DN, in->seq, b, 11);
+    dn_reply((u8)(SPI_CMD_BLK_DN | SPI_CMD_RSP), in->seq, b, 11);
     (void)rewind;
 }
 
@@ -1062,7 +1100,7 @@ void pt_on_frame(const spi_frame_t *in)
         return;
     }
     if (in->cmd == SPI_CMD_BLK_DN) {
-        on_blk_dn(in);
+        pt_fast_blk_dn(in);
         return;
     }
     if (in->cmd == SPI_CMD_CTRL) {
@@ -1266,6 +1304,7 @@ void pt_init(void)
     dma_started = 0;
     dma_prog = 0;
     dma_cnt_ok = 0;
+    dma_t0_pend = 0;
     c_spi_reset = 0;
     c_blk_abort = 0;
 }
@@ -1308,9 +1347,14 @@ void pt_poll(void)
 {
     u32 now;
 
+    if (dma_t0_pend) {
+        dma_t0 = co_tick_get();
+        dma_t0_pend = 0;
+    }
     watch_cs();
     dma_poll_cs();
-    if (dma_on && !dma_started && (u32)(co_tick_get() - dma_t0) >= PT_DMA_START_MS)
+    if (dma_on && !dma_started && !dma_t0_pend &&
+        (u32)(co_tick_get() - dma_t0) >= PT_DMA_START_MS)
         dma_abort_not_started();
     finish_dma();
     now = co_tick_get();
@@ -1336,7 +1380,8 @@ void pt_poll(void)
     }
 }
 
-void pt_note_decode(int dec)
+AT_SPI
+void pt_fast_note_decode(int dec)
 {
     if (dec == 0) {
         bad_n = 0;
@@ -1355,5 +1400,10 @@ void pt_note_decode(int dec)
         if (c_fmt != 0xFFFF)
             c_fmt++;
     }
+}
+
+void pt_note_decode(int dec)
+{
+    pt_fast_note_decode(dec);
 }
 
