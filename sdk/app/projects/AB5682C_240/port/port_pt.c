@@ -371,6 +371,18 @@ static void on_status(const spi_frame_t *in)
     reply(SPI_CMD_STATUS, in->seq, b, SPI_STATUS_LEN);
 }
 
+/* 控制帧第 64 拍会把 SPI1BUF 写成 0。第一次切到发送 DMA 时这个字节会被丢掉，
+   从第二次起它占掉 DMACNT 的第一拍：主机看到块以 0x00 开头，并且少最后一个数据字节。
+   关掉模块再读空 BUF，让每次都从 DMA 地址的第一字节开始。 */
+AT_SPI
+static void dma_tx_flush(void)
+{
+    SPI1CON = 0;
+    SPI1CPND = BIT(16);
+    (void)SPI1BUF;
+    SPI1CPND = BIT(16);
+}
+
 AT_SPI
 static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
 {
@@ -381,13 +393,17 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
     dma_exit = 0;
     dma_started = 0;
     dma_on = 1;
-    SPI1CPND = BIT(16);
+    if (!rxsel)
+        dma_tx_flush();
+    else
+        SPI1CPND = BIT(16);
     SPI1CON = (rxsel ? BIT(4) : 0) | BIT(1) | BIT(0);
     SPI1DMAADR = DMA_ADR(ptr);
     SPI1DMACNT = len;
     dma_prog = len;
     dma_cnt_ok = ((u16)SPI1DMACNT == len) ? 1 : 0;
     dma_started = 0;
+    SPI1CPND = BIT(16);
     SPI1CON |= BIT(7);
     /* DMA 期间不是逐字节控制帧。INT 保持低，避免主机用控制帧去读 MISO。 */
     PHY_INT_LOW();
