@@ -168,9 +168,12 @@ static void tx_copy_wrap(const u8 *p, u16 n)
     memcpy(tx_mem, p + tail, (size_t)(n - tail));
 }
 
-/* 显示 RAM 上一次抄很长时，块尾大约 28 字节会撕开（重复 1～2 字节后跳到后面的数据）。
-   XFER 每次最多 47 字节、单独的 28/31 字节块是齐的。这里按 32 字节一段抄，
-   每段关中断，避免和 UART 写环同时打到 .disp。 */
+/* 从 .disp 环抄进 dn_bounce。UART1 在 921600 没有硬件 FIFO，保持寄存器只有 1 字节，
+   关中断超过大约 11µs 就会丢掉还在进来的字节，所以不能一次按住 2016。
+   上限 256：blen<=256（含实测撕开的 96）整段只关一次中断，环回绕的下标也在这段里。
+   更长的块按 256 一段，段间才开中断。4fcccfc 的 32 一段没有漏关，但段间会打开中断。 */
+#define DN_COPY_IRQ_MAX 256
+
 AT_SPI
 static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
 {
@@ -178,8 +181,8 @@ static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
 
     for (off = 0; off < n; ) {
         take = (u16)(n - off);
-        if (take > 32)
-            take = 32;
+        if (take > DN_COPY_IRQ_MAX)
+            take = DN_COPY_IRQ_MAX;
         {
             GLOBAL_INT_DISABLE();
             for (i = 0; i < take; i++)
