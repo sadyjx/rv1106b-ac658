@@ -112,6 +112,50 @@ static void test_rx_rewind(void)
     expect(spi_flow_rx_ack(&f, 200, &rewind) != 0, "ack ahead is OFFSET");
 }
 
+static void test_blk_window(void)
+{
+    spi_flow_t f;
+    int rewind = 0;
+
+    spi_flow_init(&f);
+    f.rx_base = 100;
+    f.rx_next = 500;
+    f.rx_end = 800;
+    f.e1 = 500;
+    f.e2 = 150;
+    f.hist = 2;
+    expect(spi_flow_rx_blk_window(&f, 500), "ack at emit cursor");
+    expect(spi_flow_rx_blk_window(&f, 200), "ack behind emit still in window");
+    expect(spi_flow_rx_blk_window(&f, 100), "ack at rx_base");
+    expect(!spi_flow_rx_blk_window(&f, 501), "ack ahead of emit");
+    expect(!spi_flow_rx_blk_window(&f, 99), "ack behind rx_base");
+
+    expect(spi_flow_rx_ack(&f, 200, &rewind) == 0 && !rewind, "mid-window ack is not OFFSET");
+    expect(f.rx_base == 200 && f.rx_next == 500, "release base, keep emit until BLK_DN restart");
+    expect(spi_flow_rx_blk_window(&f, 200), "after release still in window");
+    spi_flow_rx_restart(&f, 200);
+    expect(f.rx_next == 200 && f.e1 == 200 && f.e2 == 200 && f.hist == 0, "restart snaps cursor");
+    expect(spi_flow_rx_unsent(&f) == 600, "unsent measured from ack");
+
+    spi_flow_init(&f);
+    f.rx_base = 100;
+    f.rx_next = 500;
+    f.rx_end = 800;
+    expect(spi_flow_rx_ack(&f, 50, &rewind) == 0, "stale ack is not XFER OFFSET");
+    expect(f.rx_base == 100 && f.rx_next == 500, "stale ack ignored");
+    expect(!spi_flow_rx_blk_window(&f, 50), "BLK_DN rejects ack behind rx_base");
+
+    spi_flow_init(&f);
+    f.rx_base = 65500;
+    f.rx_next = 100;
+    f.rx_end = 200;
+    expect(spi_flow_rx_blk_window(&f, 20), "wrap ack inside window");
+    expect(spi_flow_rx_blk_window(&f, 65500), "wrap ack at base");
+    expect(spi_flow_rx_blk_window(&f, 100), "wrap ack at next");
+    expect(!spi_flow_rx_blk_window(&f, 200), "wrap ack ahead of next");
+    expect(!spi_flow_rx_blk_window(&f, 65400), "wrap ack behind base");
+}
+
 static void test_session_dedup(void)
 {
     uint8_t raw[8];
@@ -164,6 +208,7 @@ int main(void)
     test_crc_and_frame();
     test_tx_plan();
     test_rx_rewind();
+    test_blk_window();
     test_session_dedup();
     test_xfer_parse();
     if (g_fails) {

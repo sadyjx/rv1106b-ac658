@@ -136,6 +136,10 @@ int  spi_flow_tx_plan(const spi_flow_t *f, uint16_t tx_off, uint16_t len,
                       uint16_t space, uint16_t *skip, uint16_t *take, int *is_short);
 void spi_flow_tx_commit(spi_flow_t *f, uint16_t n);
 int  spi_flow_rx_ack(spi_flow_t *f, uint16_t rx_ack, int *rewind);
+/* BLK_DN window: ack still inside the retained span [rx_base, rx_next] (mod 65536).
+   Behind the emit cursor is a legal retransmit start. Ahead of rx_next is not.
+   Behind rx_base the bytes are already dropped. */
+int  spi_flow_rx_blk_window(const spi_flow_t *f, uint16_t rx_ack);
 void spi_flow_rx_restart(spi_flow_t *f, uint16_t at);
 void spi_flow_rx_emit(spi_flow_t *f, uint16_t n, int note);
 void spi_flow_rx_produce(spi_flow_t *f, uint16_t n);

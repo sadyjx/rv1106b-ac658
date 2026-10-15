@@ -1046,11 +1046,21 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     }
     if (rewind)
         rx_dn_phys = RX_DN_IDX_INVALID;
-    sync_rx_end();
-    if ((int16_t)(rx_ack - flow.rx_next) != 0) {
+    /* §7.1: block starts at the host ack, not only when ack==rx_next.
+       XFER keeps go-back-N (continue from rx_next unless ack < E2). BLK_DN
+       is an explicit cursor: ack in [rx_base, rx_next] restarts the emit
+       point so a host sitting behind the frontier can still pull. Ack ahead
+       of rx_next already failed in spi_flow_rx_ack. Ack behind rx_base is
+       gone from the ring. BUSY above blocks a second ARM while DMA runs. */
+    if (!spi_flow_rx_blk_window(&flow, rx_ack)) {
         dn_err_off(in->seq);
         return;
     }
+    if ((int16_t)(rx_ack - flow.rx_next) < 0) {
+        spi_flow_rx_restart(&flow, rx_ack);
+        rx_dn_phys = RX_DN_IDX_INVALID;
+    }
+    sync_rx_end();
     blen = spi_flow_rx_unsent(&flow);
     if (blen > max_len)
         blen = max_len;

@@ -311,10 +311,29 @@ int spi_flow_rx_ack(spi_flow_t *f, uint16_t rx_ack, int *rewind)
 }
 
 SPI_SRAM_FN
+int spi_flow_rx_blk_window(const spi_flow_t *f, uint16_t rx_ack)
+{
+    if (!f)
+        return 0;
+    /* Same signed-distance rule as spi_flow_rx_ack: buffers are a few KB. */
+    if ((int16_t)(rx_ack - f->rx_next) > 0)
+        return 0;
+    if ((int16_t)(rx_ack - f->rx_base) < 0)
+        return 0;
+    return 1;
+}
+
+SPI_SRAM_FN
 void spi_flow_rx_restart(spi_flow_t *f, uint16_t at)
 {
-    if (f)
-        f->rx_next = at;
+    if (!f)
+        return;
+    /* Explicit BLK_DN start. Drop stale E1/E2 so go-back-N does not rewind
+       toward a cursor that this block already abandoned. */
+    f->rx_next = at;
+    f->e1 = at;
+    f->e2 = at;
+    f->hist = 0;
 }
 
 SPI_SRAM_FN
