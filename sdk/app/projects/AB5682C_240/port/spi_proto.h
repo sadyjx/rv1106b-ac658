@@ -85,8 +85,10 @@
 /* 回复 26 字节。前 6 字节仍是 sub/0/tx_expect/rx_base，旧探针只读到这里。 */
 #define SPI_FLUSH_RSP_LEN   26
 
-/* 48 字节是旧布局。50 字节时 [48..49] 为 UART 排干触顶次数（读满上限且 bit9 仍置）。 */
-#define SPI_STATUS_LEN      50
+/* 48 字节是旧布局。
+   [48..49] 片数预算用尽且 bit9 仍置的次数。
+   [50] 每片字节数，[51] 一次排干最多几片，[52] 实际用过的最大片数。 */
+#define SPI_STATUS_LEN      53
 
 typedef struct {
     uint8_t  version;
