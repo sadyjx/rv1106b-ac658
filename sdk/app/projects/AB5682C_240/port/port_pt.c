@@ -44,6 +44,30 @@ static volatile u16 rx_w;
 static volatile u16 rx_r;
 /* finish_dma emit 后的下一字节物理下标；ARM 优先用它，避免 rx_base/rx_r 与 rx_next 短暂错位。 */
 static u16 rx_dn_phys = RX_DN_IDX_INVALID;
+/* BLK_DN 诊断环（仅记录，不改数据路径）。 */
+typedef struct {
+    u16 rx_r;
+    u16 rx_w;
+    u16 rx_base;
+    u16 rx_next;
+    u16 rx_ack;
+    u16 rx_unsent;
+    u16 ring_used;
+    u16 arm_idx;
+    u16 rx_dn_phys_snap;
+    u16 rx_idx_u16;
+    u8  idx_use_dn;
+    u8  idx_match;
+    u16 blen;
+    u16 arm_crc;
+    u16 emit_start;
+    u16 emit_len;
+} pt_dn_diag_t;
+static pt_dn_diag_t dn_diag[SPI_DN_DIAG_SLOTS];
+static u8 dn_diag_head;
+static u8 dn_diag_count;
+static u16 dn_last_emit_start;
+static u16 dn_last_emit_len;
 static volatile u32 uart_rx_bytes;
 static u16 tx_w;
 static u16 tx_commit;
@@ -163,6 +187,101 @@ static void rx_drop_prefix(u16 old_base)
     if (n)
         rx_dn_phys = RX_DN_IDX_INVALID;
     rx_r = (u16)(rx_r + n);
+}
+
+AT_SPI
+static void dn_diag_clear(void)
+{
+    dn_diag_head  = 0;
+    dn_diag_count = 0;
+    dn_last_emit_start = 0;
+    dn_last_emit_len     = 0;
+}
+
+AT_SPI
+static void dn_diag_note_emit(u16 start, u16 len)
+{
+    dn_last_emit_start = start;
+    dn_last_emit_len   = len;
+}
+
+AT_SPI
+static void dn_diag_push_arm(u16 rx_ack, u32 pos, u16 blen, u16 arm_crc)
+{
+    pt_dn_diag_t *e;
+    u32 idx_calc;
+    u8 use_dn;
+
+    if (blen == 0)
+        return;
+    e = &dn_diag[dn_diag_head];
+    e->rx_r            = rx_r;
+    e->rx_w            = rx_w;
+    e->rx_base         = flow.rx_base;
+    e->rx_next         = flow.rx_next;
+    e->rx_ack          = rx_ack;
+    e->rx_unsent       = spi_flow_rx_unsent(&flow);
+    e->ring_used       = (u16)(rx_w - rx_r);
+    e->arm_idx         = (u16)pos;
+    e->rx_dn_phys_snap = rx_dn_phys;
+    idx_calc           = rx_idx_u32(flow.rx_next);
+    e->rx_idx_u16      = (u16)idx_calc;
+    use_dn             = (rx_dn_phys != RX_DN_IDX_INVALID) ? 1 : 0;
+    e->idx_use_dn      = use_dn;
+    e->idx_match       = (pos == idx_calc) ? 1 : 0;
+    if (use_dn && pos == (u32)rx_dn_phys)
+        e->idx_match = 1;
+    e->blen       = blen;
+    e->arm_crc    = arm_crc;
+    e->emit_start = dn_last_emit_start;
+    e->emit_len   = dn_last_emit_len;
+    dn_diag_head  = (u8)((dn_diag_head + 1) % SPI_DN_DIAG_SLOTS);
+    if (dn_diag_count < SPI_DN_DIAG_SLOTS)
+        dn_diag_count++;
+}
+
+/* out 须 >= 32 字节。slot: 0=最新，1=次新…；0xFF=摘要。 */
+AT_SPI
+static u8 dn_diag_fill(u8 slot, u8 *out)
+{
+    u8 idx;
+    const pt_dn_diag_t *e;
+
+    if (!out)
+        return 0;
+    if (slot == 0xFF) {
+        spi_put_be16(out + 0, dn_diag_count);
+        out[2] = dn_diag_head;
+        out[3] = 0;
+        spi_put_be16(out + 4, dn_last_emit_start);
+        spi_put_be16(out + 6, dn_last_emit_len);
+        return 8;
+    }
+    if (dn_diag_count == 0)
+        return 0;
+    if (slot >= dn_diag_count)
+        slot = (u8)(dn_diag_count - 1);
+    idx = (u8)((dn_diag_head + SPI_DN_DIAG_SLOTS - 1 - slot) % SPI_DN_DIAG_SLOTS);
+    e   = &dn_diag[idx];
+    spi_put_be16(out + 0, e->rx_r);
+    spi_put_be16(out + 2, e->rx_w);
+    spi_put_be16(out + 4, e->rx_base);
+    spi_put_be16(out + 6, e->rx_next);
+    spi_put_be16(out + 8, e->rx_ack);
+    spi_put_be16(out + 10, e->rx_unsent);
+    spi_put_be16(out + 12, e->ring_used);
+    spi_put_be16(out + 14, e->arm_idx);
+    spi_put_be16(out + 16, e->rx_dn_phys_snap);
+    spi_put_be16(out + 18, e->rx_idx_u16);
+    out[20] = e->idx_use_dn;
+    out[21] = e->idx_match;
+    out[22] = slot;
+    out[23] = idx;
+    spi_put_be16(out + 24, e->blen);
+    spi_put_be16(out + 26, e->arm_crc);
+    spi_put_be16(out + 28, e->emit_start);
+    spi_put_be16(out + 30, e->emit_len);
+    return 32;
 }
 
 AT_ISR
@@ -651,6 +770,7 @@ static void finish_dma(void)
     }
     {
         u16 start = flow.rx_next;
+        dn_diag_note_emit(start, dma_len);
         spi_flow_rx_emit(&flow, dma_len, 1);
         sync_rx_end();
         if (rx_dn_phys == RX_DN_IDX_INVALID)
@@ -955,6 +1075,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     arm_id = id;
     arm_len = blen;
     arm_crc = spi_crc16_sram(0xFFFF, dn_bounce, blen);
+    dn_diag_push_arm(rx_ack, pos, blen, arm_crc);
     b[0] = SPI_BLK_PHASE_ARM;
     b[1] = SPI_BLK_ST_OK;
     b[2] = id;
@@ -1010,6 +1131,7 @@ static void flush_rings(u8 bits)
         flow.e1 = 0;
         flow.e2 = 0;
         flow.hist = 0;
+        dn_diag_clear();
     }
     GLOBAL_INT_RESTORE();
 }
@@ -1125,6 +1247,21 @@ static void on_ctrl(const spi_frame_t *in)
     if (sub == SPI_CTRL_INFO) {
         put_fw_info(b + 2);
         reply(SPI_CMD_CTRL, in->seq, b, 16);
+        return;
+    }
+    if (sub == SPI_CTRL_DN_DIAG) {
+        u8 slot = 0;
+        u8 n;
+        if (in->len >= 2)
+            slot = in->data[1];
+        n = dn_diag_fill(slot, b + 2);
+        if (n == 0) {
+            err_code(in->seq, SPI_ERR_PARAM);
+            return;
+        }
+        b[0] = SPI_CTRL_DN_DIAG;
+        b[1] = 0;
+        reply(SPI_CMD_CTRL, in->seq, b, (u16)(2 + n));
         return;
     }
     err_code(in->seq, SPI_ERR_PARAM);

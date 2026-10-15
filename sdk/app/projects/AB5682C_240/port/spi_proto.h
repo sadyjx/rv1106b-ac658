@@ -73,6 +73,9 @@
 #define SPI_CTRL_CLEAR      5
 #define SPI_CTRL_MCU_RESET  6   /* 看门狗复位 658 自身，载荷须为 A5 5A */
 #define SPI_CTRL_INFO       7   /* 无副作用。git 短哈希、dirty、编译时间、协议版本、SRAM 余量 */
+#define SPI_CTRL_DN_DIAG    8   /* 只读。data[1]=槽 0..11 或 0xFF 摘要；回复 34B 见 port_pt */
+#define SPI_DN_DIAG_SLOTS   12
+#define SPI_DN_DIAG_RSP_LEN 34
 
 #define SPI_FLUSH_TX        0x01
 #define SPI_FLUSH_RX        0x02
