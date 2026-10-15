@@ -118,10 +118,13 @@ static void test_blk_dn_dma_len(void)
     expect(spi_blk_dn_dma_len(2016) == 2016, "multiple of 32 stays");
     expect(spi_blk_dn_dma_len(2046) == 2016, "remainder 30 drops");
     expect(spi_blk_dn_dma_len(63) == 32, "63 drops 31");
+    expect(spi_blk_dn_dma_len(95) == 64, "95 drops 31");
     expect(spi_blk_dn_dma_len(708) == 704, "remainder 4 drops");
     expect(spi_blk_dn_dma_len(307) == 288, "remainder 19 drops");
     expect(spi_blk_dn_dma_len(141) == 128, "remainder 13 drops");
-    expect(spi_blk_dn_dma_len(31) == 31, "short 31 is not emptied");
+    expect(spi_blk_dn_dma_len(31) == 16, "31 splits to 16, rest stays");
+    expect(spi_blk_dn_dma_len(15) == 15, "short 15 stays");
+    expect(spi_blk_dn_dma_len(16) == 16, "short 16 stays");
     expect(spi_blk_dn_dma_len(28) == 28, "short 28 is not emptied");
     expect(spi_blk_dn_dma_len(1024) == 1024, "1024 stays");
     expect(spi_blk_dn_dma_len(0) == 0, "zero stays");

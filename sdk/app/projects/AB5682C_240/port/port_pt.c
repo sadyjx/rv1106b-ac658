@@ -1103,6 +1103,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     }
     if (blen > (PT_DN_BOUNCE - 1))
         blen = (u16)(PT_DN_BOUNCE - 1);
+    /* 不会是非 0 且余数 31。31 在这里变成 16，剩下的 15 留在环里。 */
     blen = spi_blk_dn_dma_len(blen);
     if (blen == 0) {
         b[0] = SPI_BLK_PHASE_ARM;

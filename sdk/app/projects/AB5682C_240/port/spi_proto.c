@@ -367,12 +367,17 @@ uint16_t spi_flow_rx_unsent(const spi_flow_t *f)
     return (uint16_t)(f->rx_end - f->rx_next);
 }
 
-/* 长度不是 32 的倍数时（余数 31/28/19/4…，含 2047），尾部会跳到块后面的字节。
-   只 DMA 对齐前缀，余数留在环里下次再发。
-   不足 32 的整段单独发是对的（31 和 28 都核对过），收成 0 会把帧尾永远留在环里。 */
+/* 长度不是 32 的倍数时，只 DMA 对齐前缀，余数留到下次。
+   余数 31 整段都不能 DMA，含 blen==31：06ef64a6 上这块在偏移 7 丢掉后面的文件字节。
+   31 拆成 16+15。16 与 15 都不是余数 31，同一次里 17/19 是齐的。不要收成 0。 */
 SPI_SRAM_FN
 uint16_t spi_blk_dn_dma_len(uint16_t blen)
 {
+    if ((blen & 31) == 31) {
+        if (blen < 32)
+            return 16;
+        return (uint16_t)(blen & ~31u);
+    }
     if (blen >= 32 && (blen & 31) != 0)
         return (uint16_t)(blen & ~31u);
     return blen;
