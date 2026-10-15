@@ -27,6 +27,23 @@ static void uart1_rx_handle(u8 *buf, u16 len)
     (void)uart1_rx_wr;
 }
 
+/* 与 uart_isr 里 UART1 的读法相同：BIT(9) 置位才读 DATA。可在 SPI FIQ 里调用。 */
+AT(.com_text.uart)
+void uart1_poll_rx(void)
+{
+    u8 b;
+
+    if (!(UART1CON & BIT(9)))
+        return;
+    GLOBAL_INT_DISABLE();
+    if (UART1CON & BIT(9)) {
+        UART1CPND |= BIT(9);
+        b = (u8)UART1DATA;
+        pt_uart_rx(&b, 1);
+    }
+    GLOBAL_INT_RESTORE();
+}
+
 void uart1_init(u32 baudrate)
 {
     if (baudrate == 0) {

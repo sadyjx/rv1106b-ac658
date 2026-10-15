@@ -168,28 +168,21 @@ static void tx_copy_wrap(const u8 *p, u16 n)
     memcpy(tx_mem, p + tail, (size_t)(n - tail));
 }
 
-/* 从 .disp 环抄进 dn_bounce。UART1 在 921600 没有硬件 FIFO，保持寄存器只有 1 字节，
-   关中断超过大约 11µs 就会丢掉还在进来的字节，所以不能一次按住 2016。
-   上限 256：blen<=256（含实测撕开的 96）整段只关一次中断，环回绕的下标也在这段里。
-   更长的块按 256 一段，段间才开中断。4fcccfc 的 32 一段没有漏关，但段间会打开中断。 */
-#define DN_COPY_IRQ_MAX 256
-
+/* 与 XFER 相同的字节抄法，不关着中断抄一整段。
+   BLK_DN 的 ARM 在 SPI FIQ 里执行。UART1 是低优先级，这段时间进不了 uart_isr，
+   保持寄存器只有 1 字节。以前按 <=256 关中断抄：128 整段一次关完，2016 按 256
+   分段、段间恢复 PICCON，但人还在 FIQ 里，UART 仍然进不来。环上就留下大约 30 字节缺口。
+   主机 CRC 与 bounce 一致，缺口在抄进 bounce 时已经在，不是 TX DMA 改出来的。
+   blen=128 的撕裂在偏移 33，也不在分段边界上。
+   每抄 1 字节把挂起的 UART 字节收进环。正在抄的区间是已经落环的快照。 */
 AT_SPI
 static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
 {
-    u16 off, take, i;
+    u16 i;
 
-    for (off = 0; off < n; ) {
-        take = (u16)(n - off);
-        if (take > DN_COPY_IRQ_MAX)
-            take = DN_COPY_IRQ_MAX;
-        {
-            GLOBAL_INT_DISABLE();
-            for (i = 0; i < take; i++)
-                dst[off + i] = rx_mem[(pos + off + i) & PT_RX_MASK];
-            GLOBAL_INT_RESTORE();
-        }
-        off = (u16)(off + take);
+    for (i = 0; i < n; i++) {
+        dst[i] = rx_mem[(pos + i) & PT_RX_MASK];
+        uart1_poll_rx();
     }
 }
 

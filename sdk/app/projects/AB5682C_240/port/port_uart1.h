@@ -34,6 +34,9 @@ void uart1_send_str(const char *str);           //发字符串, 遇到 '\0' 结�
 u16  uart1_read(u8 *buf, u16 len);              //最多搬 len 字节, 返回实际搬到的字节数
 u16  uart1_rx_count(void);                      //缓冲里还有多少字节没搬走
 void uart1_rx_flush(void);                      //丢弃缓冲里所有还没搬走的数据
+/* BLK 抄环跑在 SPI 高优先级中断里，UART 中断进不来。保持寄存器只有 1 字节，
+   不在这里读走就会被下一字节盖掉。有挂起的接收就收进 pt 环，没有就立刻返回。 */
+void uart1_poll_rx(void);
 
 //把接收缓冲搬到空为止, 搬的时候顺手喂一份给解析层(挂过 uart1_parser_attach() 之后,
 //每搬一次就会触发若干次行回调)。主循环每轮调一次。
