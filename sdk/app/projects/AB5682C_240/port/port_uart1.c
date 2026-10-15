@@ -27,27 +27,34 @@ static void uart1_rx_handle(u8 *buf, u16 len)
     (void)uart1_rx_wr;
 }
 
-/* BIT(9) 是「接收缓冲里还有字节」，不是「恰好 1 字节」。
-   uart_isr 和上一版这里都只读 1 字节再清 pending。921600 约 11µs 一字节，
-   抄显示 RAM 的这一下往往不止 11µs，缓冲里会堆多字节。只取走 1 个再清标志，
-   剩下的要等下一次标志；硬件侧一次能堆 16 字节，对上金标里固定的 +16 缺口。
-   这里读到 BIT(9) 落下为止。没有字节计数寄存器，用 64 次封顶，避免标志卡死空转。 */
+/* SDK 的 uart_isr 在中断里只处理 1 字节：先写 UART1CPND bit9，再读一次 UART1DATA。
+   那是给「退出中断后硬件会再次置位」用的。
+   这里跑在 SPI FIQ 里，低优先级 uart_isr 不会接着进来。
+   UART1CON bit9 在接收缓冲非空时保持为 1，读 UART1DATA 弹出 1 字节，本身不清 bit9。
+   每读 1 字节就写 CPND，会把 pending 打掉；缓冲里剩下的字节要等下一字节进来才再置位。
+   缓冲大约 16 字节，一次漏掉就是金标里固定的 +16。
+   所以先连续读 DATA，直到 bit9 自己落下，最后再清一次 CPND。
+   没有 RX 计数寄存器（HSUART 才有 HSUT0FIFOCNT）。64 次封顶，避免标志卡死。
+   返回本次读到的字节数。 */
 AT(.com_text.uart)
-void uart1_poll_rx(void)
+u8 uart1_poll_rx(void)
 {
     u8 b;
     u8 n;
 
     if (!(UART1CON & BIT(9)))
-        return;
+        return 0;
     GLOBAL_INT_DISABLE();
-    /* 先读 DATA 再清 pending。标志还在就说明缓冲里还有下一字节，继续读。 */
-    for (n = 0; n < 64 && (UART1CON & BIT(9)); n++) {
+    n = 0;
+    while ((UART1CON & BIT(9)) && n < 64) {
         b = (u8)UART1DATA;
-        UART1CPND |= BIT(9);
         pt_uart_rx(&b, 1);
+        n++;
     }
+    if (n && !(UART1CON & BIT(9)))
+        UART1CPND |= BIT(9);
     GLOBAL_INT_RESTORE();
+    return n;
 }
 
 void uart1_init(u32 baudrate)

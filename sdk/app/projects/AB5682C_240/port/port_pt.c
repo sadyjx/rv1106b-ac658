@@ -78,6 +78,7 @@ static u8  flags;
 static u8  modem_state;
 static u32 uart_baud;
 static u16 blk_hint = PT_HINT_DEF;
+/* c_uart：一次 uart1_poll_rx 读到的最大字节数，经 STATUS 的 uart_err 带出来。 */
 static u16 c_ok, c_size, c_crc, c_fmt, c_rx_drop, c_uart;
 static u16 c_blk_ok, c_blk_fail, c_rewind, c_hs_fail;
 static u16 c_spi_reset, c_blk_abort;
@@ -168,6 +169,13 @@ static void tx_copy_wrap(const u8 *p, u16 n)
     memcpy(tx_mem, p + tail, (size_t)(n - tail));
 }
 
+AT_SPI
+static void note_uart_poll(u8 n)
+{
+    if (n > c_uart)
+        c_uart = n;
+}
+
 /* 与 XFER 相同的字节抄法，不关着中断抄一整段。
    BLK_DN 的 ARM 在 SPI FIQ 里执行。UART1 是低优先级，这段时间进不了 uart_isr，
    保持寄存器只有 1 字节。以前按 <=256 关中断抄：128 整段一次关完，2016 按 256
@@ -182,7 +190,7 @@ static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
 
     for (i = 0; i < n; i++) {
         dst[i] = rx_mem[(pos + i) & PT_RX_MASK];
-        uart1_poll_rx();
+        note_uart_poll(uart1_poll_rx());
     }
 }
 
@@ -345,7 +353,7 @@ void pt_dma_on_cs(u8 cs_high, u8 edge)
     if (!dma_on)
         return;
     /* DMA 期间 SPI FIQ 占着高优先级，uart_isr 进不来。只往环尾追加，不碰 bounce。 */
-    uart1_poll_rx();
+    note_uart_poll(uart1_poll_rx());
     /* GO 之后 CS 本来就是高。没见过本块的下降、计数也没动，就还停在 armed。 */
     if (!dma_started) {
         if (edge || !cs_high || dma_count_moved())
@@ -1577,7 +1585,7 @@ void pt_poll(void)
     u32 now;
 
     /* DMA 等待在主循环里转。SPI FIQ 没占满的空隙也把 UART 排干。 */
-    uart1_poll_rx();
+    note_uart_poll(uart1_poll_rx());
     if (dma_t0_pend) {
         dma_t0 = co_tick_get();
         dma_t0_pend = 0;
