@@ -144,6 +144,7 @@ void spi_flow_rx_restart(spi_flow_t *f, uint16_t at);
 void spi_flow_rx_emit(spi_flow_t *f, uint16_t n, int note);
 void spi_flow_rx_produce(spi_flow_t *f, uint16_t n);
 uint16_t spi_flow_rx_unsent(const spi_flow_t *f);
+uint16_t spi_blk_dn_dma_len(uint16_t blen);
 uint16_t spi_flow_rx_used(const spi_flow_t *f);
 
 int spi_xfer_parse(const uint8_t *data, uint16_t len,

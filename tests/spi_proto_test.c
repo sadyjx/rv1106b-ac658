@@ -112,6 +112,17 @@ static void test_rx_rewind(void)
     expect(spi_flow_rx_ack(&f, 200, &rewind) != 0, "ack ahead is OFFSET");
 }
 
+static void test_blk_dn_dma_len(void)
+{
+    expect(spi_blk_dn_dma_len(2047) == 2016, "2047 drops the 31-byte tail");
+    expect(spi_blk_dn_dma_len(2016) == 2016, "multiple of 32 stays");
+    expect(spi_blk_dn_dma_len(2046) == 2046, "remainder 30 stays");
+    expect(spi_blk_dn_dma_len(63) == 32, "63 drops 31");
+    expect(spi_blk_dn_dma_len(31) == 31, "short 31 is not emptied");
+    expect(spi_blk_dn_dma_len(1024) == 1024, "1024 stays");
+    expect(spi_blk_dn_dma_len(0) == 0, "zero stays");
+}
+
 static void test_blk_window(void)
 {
     spi_flow_t f;
@@ -208,6 +219,7 @@ int main(void)
     test_crc_and_frame();
     test_tx_plan();
     test_rx_rewind();
+    test_blk_dn_dma_len();
     test_blk_window();
     test_session_dedup();
     test_xfer_parse();

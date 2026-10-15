@@ -367,6 +367,16 @@ uint16_t spi_flow_rx_unsent(const spi_flow_t *f)
     return (uint16_t)(f->rx_end - f->rx_next);
 }
 
+/* SPI1 TX DMA：长度 mod 32 == 31（含 2047）时，最后 31 字节会从块尾之后再取 31 字节。
+   前 32*n 字节是对的。这种长度只 DMA 对齐前缀，余数留在环里下次再发。 */
+SPI_SRAM_FN
+uint16_t spi_blk_dn_dma_len(uint16_t blen)
+{
+    if (blen > 31 && (blen & 31) == 31)
+        return (uint16_t)(blen & ~31u);
+    return blen;
+}
+
 SPI_SRAM_FN
 uint16_t spi_flow_rx_used(const spi_flow_t *f)
 {
