@@ -344,6 +344,8 @@ void pt_dma_on_cs(u8 cs_high, u8 edge)
 {
     if (!dma_on)
         return;
+    /* DMA 期间 SPI FIQ 占着高优先级，uart_isr 进不来。只往环尾追加，不碰 bounce。 */
+    uart1_poll_rx();
     /* GO 之后 CS 本来就是高。没见过本块的下降、计数也没动，就还停在 armed。 */
     if (!dma_started) {
         if (edge || !cs_high || dma_count_moved())
@@ -1574,6 +1576,8 @@ void pt_poll(void)
 {
     u32 now;
 
+    /* DMA 等待在主循环里转。SPI FIQ 没占满的空隙也把 UART 排干。 */
+    uart1_poll_rx();
     if (dma_t0_pend) {
         dma_t0 = co_tick_get();
         dma_t0_pend = 0;

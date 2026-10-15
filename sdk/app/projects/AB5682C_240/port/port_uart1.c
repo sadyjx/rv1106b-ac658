@@ -27,18 +27,24 @@ static void uart1_rx_handle(u8 *buf, u16 len)
     (void)uart1_rx_wr;
 }
 
-/* 与 uart_isr 里 UART1 的读法相同：BIT(9) 置位才读 DATA。可在 SPI FIQ 里调用。 */
+/* BIT(9) 是「接收缓冲里还有字节」，不是「恰好 1 字节」。
+   uart_isr 和上一版这里都只读 1 字节再清 pending。921600 约 11µs 一字节，
+   抄显示 RAM 的这一下往往不止 11µs，缓冲里会堆多字节。只取走 1 个再清标志，
+   剩下的要等下一次标志；硬件侧一次能堆 16 字节，对上金标里固定的 +16 缺口。
+   这里读到 BIT(9) 落下为止。没有字节计数寄存器，用 64 次封顶，避免标志卡死空转。 */
 AT(.com_text.uart)
 void uart1_poll_rx(void)
 {
     u8 b;
+    u8 n;
 
     if (!(UART1CON & BIT(9)))
         return;
     GLOBAL_INT_DISABLE();
-    if (UART1CON & BIT(9)) {
-        UART1CPND |= BIT(9);
+    /* 先读 DATA 再清 pending。标志还在就说明缓冲里还有下一字节，继续读。 */
+    for (n = 0; n < 64 && (UART1CON & BIT(9)); n++) {
         b = (u8)UART1DATA;
+        UART1CPND |= BIT(9);
         pt_uart_rx(&b, 1);
     }
     GLOBAL_INT_RESTORE();
