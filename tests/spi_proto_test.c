@@ -114,11 +114,15 @@ static void test_rx_rewind(void)
 
 static void test_blk_dn_dma_len(void)
 {
-    expect(spi_blk_dn_dma_len(2047) == 2016, "2047 drops the 31-byte tail");
+    expect(spi_blk_dn_dma_len(2047) == 2016, "2047 drops the partial tail");
     expect(spi_blk_dn_dma_len(2016) == 2016, "multiple of 32 stays");
-    expect(spi_blk_dn_dma_len(2046) == 2046, "remainder 30 stays");
+    expect(spi_blk_dn_dma_len(2046) == 2016, "remainder 30 drops");
     expect(spi_blk_dn_dma_len(63) == 32, "63 drops 31");
+    expect(spi_blk_dn_dma_len(708) == 704, "remainder 4 drops");
+    expect(spi_blk_dn_dma_len(307) == 288, "remainder 19 drops");
+    expect(spi_blk_dn_dma_len(141) == 128, "remainder 13 drops");
     expect(spi_blk_dn_dma_len(31) == 31, "short 31 is not emptied");
+    expect(spi_blk_dn_dma_len(28) == 28, "short 28 is not emptied");
     expect(spi_blk_dn_dma_len(1024) == 1024, "1024 stays");
     expect(spi_blk_dn_dma_len(0) == 0, "zero stays");
 }

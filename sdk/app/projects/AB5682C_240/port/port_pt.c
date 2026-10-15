@@ -168,6 +168,28 @@ static void tx_copy_wrap(const u8 *p, u16 n)
     memcpy(tx_mem, p + tail, (size_t)(n - tail));
 }
 
+/* 显示 RAM 上一次抄很长时，块尾大约 28 字节会撕开（重复 1～2 字节后跳到后面的数据）。
+   XFER 每次最多 47 字节、单独的 28/31 字节块是齐的。这里按 32 字节一段抄，
+   每段关中断，避免和 UART 写环同时打到 .disp。 */
+AT_SPI
+static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
+{
+    u16 off, take, i;
+
+    for (off = 0; off < n; ) {
+        take = (u16)(n - off);
+        if (take > 32)
+            take = 32;
+        {
+            GLOBAL_INT_DISABLE();
+            for (i = 0; i < take; i++)
+                dst[off + i] = rx_mem[(pos + off + i) & PT_RX_MASK];
+            GLOBAL_INT_RESTORE();
+        }
+        off = (u16)(off + take);
+    }
+}
+
 AT_SPI
 static void sync_rx_end(void)
 {
@@ -976,7 +998,6 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     int rewind = 0;
     u8 b[11];
     u32 pos;
-    u16 i;
 
     if (!in)
         return;
@@ -1011,8 +1032,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
 #if PT_BLK_DN_PAD
         dn_pad_mem[0] = 0xA5;
         pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : rx_idx_u32(flow.rx_next);
-        for (i = 0; i < arm_len; i++)
-            dn_pad_mem[1 + i] = rx_mem[(pos + i) & PT_RX_MASK];
+        dn_copy_from_ring(dn_pad_mem + 1, pos, arm_len);
         dma_ptr = dn_pad_mem;
         dma_kick(dma_ptr, (u16)(arm_len + 1), 0);
 #else
@@ -1093,8 +1113,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         armed = 0;
         return;
     }
-    for (i = 0; i < blen; i++)
-        dn_bounce[i] = rx_mem[(pos + i) & PT_RX_MASK];
+    dn_copy_from_ring(dn_bounce, pos, blen);
     armed = 1;
     arm_id = id;
     arm_len = blen;
