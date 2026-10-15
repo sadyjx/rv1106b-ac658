@@ -25,6 +25,7 @@
 #define PT_HINT_DEF     256
 #define PT_UART_BUDGET  256
 #define PT_UART_IDLE_MS 8
+#define RX_DN_IDX_INVALID 0xFFFFu
 
 #define AT_SPI __attribute__((section(".com_text.spi"), noinline))
 #define AT_ISR __attribute__((section(".com_text.isr"), noinline))
@@ -41,6 +42,8 @@ static u8  tx_bounce[PT_TX_BOUNCE] __attribute__((aligned(4)));
 static u8  tx_mem[PT_TX_CAP] AT(.pt.txring);
 static volatile u16 rx_w;
 static volatile u16 rx_r;
+/* finish_dma emit 后的下一字节物理下标；ARM 优先用它，避免 rx_base/rx_r 与 rx_next 短暂错位。 */
+static u16 rx_dn_phys = RX_DN_IDX_INVALID;
 static volatile u32 uart_rx_bytes;
 static u16 tx_w;
 static u16 tx_commit;
@@ -148,9 +151,17 @@ static void sync_rx_end(void)
 }
 
 AT_SPI
+static u32 rx_idx_u32(u16 stream_off)
+{
+    return (u32)rx_r + (u32)(u16)(stream_off - flow.rx_base);
+}
+
+AT_SPI
 static void rx_drop_prefix(u16 old_base)
 {
     u16 n = (u16)(flow.rx_base - old_base);
+    if (n)
+        rx_dn_phys = RX_DN_IDX_INVALID;
     rx_r = (u16)(rx_r + n);
 }
 
@@ -314,11 +325,9 @@ static void on_xfer(const spi_frame_t *in)
     spi_put_be16(out + 3, flow.rx_next);
     {
         u16 i;
-        u16 idx = rx_r;
-        u16 ahead = (u16)(flow.rx_next - flow.rx_base);
-        idx = (u16)(rx_r + ahead);
+        u32 pos = rx_idx_u32(flow.rx_next);
         for (i = 0; i < nsend; i++)
-            out[7 + i] = rx_mem[(idx + i) & PT_RX_MASK];
+            out[7 + i] = rx_mem[(pos + i) & PT_RX_MASK];
     }
     spi_flow_rx_emit(&flow, nsend, nsend ? 1 : 0);
     spi_put_be16(out + 5, spi_flow_rx_unsent(&flow));
@@ -640,7 +649,15 @@ static void finish_dma(void)
         armed = 0;
         return;
     }
-    spi_flow_rx_emit(&flow, dma_len, 1);
+    {
+        u16 start = flow.rx_next;
+        spi_flow_rx_emit(&flow, dma_len, 1);
+        sync_rx_end();
+        if (rx_dn_phys == RX_DN_IDX_INVALID)
+            rx_dn_phys = (u16)(rx_idx_u32(start) + dma_len);
+        else
+            rx_dn_phys = (u16)(rx_dn_phys + dma_len);
+    }
     {
         u8 b[7];
         b[0] = SPI_BLK_PHASE_RESULT;
@@ -834,7 +851,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     u16 rx_ack, max_len, blen;
     int rewind = 0;
     u8 b[11];
-    u16 idx;
+    u32 pos;
     u16 i;
 
     if (!in)
@@ -869,12 +886,12 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         dma_t0_pend = 1;
 #if PT_BLK_DN_PAD
         dn_pad_mem[0] = 0xA5;
+        pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : rx_idx_u32(flow.rx_next);
         for (i = 0; i < arm_len; i++)
-            dn_pad_mem[1 + i] = rx_mem[(rx_r + (u16)(flow.rx_next - flow.rx_base) + i) & PT_RX_MASK];
+            dn_pad_mem[1 + i] = rx_mem[(pos + i) & PT_RX_MASK];
         dma_ptr = dn_pad_mem;
         dma_kick(dma_ptr, (u16)(arm_len + 1), 0);
 #else
-        (void)idx;
         dma_ptr = dn_bounce;
         dma_kick(dma_ptr, arm_len, 0);
 #endif
@@ -907,6 +924,8 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         }
         rx_drop_prefix(old_base);
     }
+    if (rewind)
+        rx_dn_phys = RX_DN_IDX_INVALID;
     sync_rx_end();
     if ((int16_t)(rx_ack - flow.rx_next) != 0) {
         dn_err_off(in->seq);
@@ -915,7 +934,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     blen = spi_flow_rx_unsent(&flow);
     if (blen > max_len)
         blen = max_len;
-    idx = (u16)(rx_r + (u16)(flow.rx_next - flow.rx_base));
+    pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : rx_idx_u32(flow.rx_next);
     if (blen > (PT_DN_BOUNCE - 1))
         blen = (u16)(PT_DN_BOUNCE - 1);
     if (blen == 0) {
@@ -931,7 +950,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         return;
     }
     for (i = 0; i < blen; i++)
-        dn_bounce[i] = rx_mem[(u16)(idx + i) & PT_RX_MASK];
+        dn_bounce[i] = rx_mem[(pos + i) & PT_RX_MASK];
     armed = 1;
     arm_id = id;
     arm_len = blen;
@@ -959,6 +978,7 @@ static void flush_rings(u8 bits)
         rx_r = rx_w;
         flow.rx_base = flow.rx_end;
         flow.rx_next = flow.rx_end;
+        rx_dn_phys = RX_DN_IDX_INVALID;
     }
     if ((bits & SPI_FLUSH_ZERO) == SPI_FLUSH_ZERO) {
         /* 停掉还在跑的块。dma_hw_byte 在 SRAM，这里已经关中断。 */
@@ -986,6 +1006,7 @@ static void flush_rings(u8 bits)
         flow.rx_base = 0;
         flow.rx_next = 0;
         flow.rx_end = 0;
+        rx_dn_phys = RX_DN_IDX_INVALID;
         flow.e1 = 0;
         flow.e2 = 0;
         flow.hist = 0;
@@ -1155,6 +1176,8 @@ static int pull_ok(void)
         else
             hs_ok = 0;
     }
+    if (n)
+        rx_dn_phys = RX_DN_IDX_INVALID;
     flow.rx_base = (u16)(flow.rx_base + n);
     flow.rx_next = flow.rx_base;
     flow.rx_end = (u16)(flow.rx_base + (u16)(rx_w - rx_r));
@@ -1224,6 +1247,7 @@ static void handshake(void)
             rx_r = rx_w = 0;
             flow.rx_base = flow.rx_next = flow.rx_end = 0;
             flow.hist = 0;
+            rx_dn_phys = RX_DN_IDX_INVALID;
             modem_state = 3;
             flags = (u8)(flags | SPI_FL_MODEM_READY);
             return;
