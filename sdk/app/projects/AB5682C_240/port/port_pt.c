@@ -891,6 +891,13 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         dn_err_code(in->seq, SPI_ERR_TOO_BIG);
         return;
     }
+    if ((dma_on && dma_dir == 2) || (armed && arm_len > 0)) {
+        u8 e[2];
+        e[0] = SPI_ERR_BUSY;
+        e[1] = id;
+        dn_err(in->seq, e, 2);
+        return;
+    }
     sync_rx_end();
     {
         u16 old_base = flow.rx_base;
@@ -900,8 +907,11 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         }
         rx_drop_prefix(old_base);
     }
-    spi_flow_rx_restart(&flow, rx_ack);
     sync_rx_end();
+    if ((int16_t)(rx_ack - flow.rx_next) != 0) {
+        dn_err_off(in->seq);
+        return;
+    }
     blen = spi_flow_rx_unsent(&flow);
     if (blen > max_len)
         blen = max_len;
