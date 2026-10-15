@@ -78,8 +78,9 @@ static u8  flags;
 static u8  modem_state;
 static u32 uart_baud;
 static u16 blk_hint = PT_HINT_DEF;
-/* c_uart：一次 uart1_poll_rx 读到的最大字节数，经 STATUS 的 uart_err 带出来。 */
-static u16 c_ok, c_size, c_crc, c_fmt, c_rx_drop, c_uart;
+/* c_uart：一次排干读到的最大字节数，经 STATUS 的 uart_err 带出来。
+   c_uart_cap：读满上限且 bit9 仍置的次数，STATUS [48..49]。 */
+static u16 c_ok, c_size, c_crc, c_fmt, c_rx_drop, c_uart, c_uart_cap;
 static u16 c_blk_ok, c_blk_fail, c_rewind, c_hs_fail;
 static u16 c_spi_reset, c_blk_abort;
 static u32 boot_at;
@@ -169,39 +170,45 @@ static void tx_copy_wrap(const u8 *p, u16 n)
     memcpy(tx_mem, p + tail, (size_t)(n - tail));
 }
 
-AT_SPI
-static void note_uart_poll(u8 n)
-{
-    if (n > c_uart)
-        c_uart = n;
-}
-
-/* SPI 临界区里的 UART 排干。环快满时最多 1 字节，好让从机先把 CS / 回复做完。
-   字节仍进 pt_uart_rx：环真满了记 rx_drop，不在这里把 FIFO 一次排空。 */
-#define PT_SPI_UART_COPY_CAP  8
+/* 硬件 RX FIFO 大约 16 字节。抄环一次要能排空；DMA 一拍只读 1 字节。
+   环快满时最多 1 字节，好让从机先把 CS / 回复做完。 */
+#define PT_SPI_UART_COPY_CAP  16
 #define PT_SPI_UART_DMA_CAP   1
 #define PT_RX_POLL_MIN_FREE   32
 
 AT_ISR
-static u8 spi_uart_poll(u8 cap)
+static void note_uart_cap(u8 n, u8 cap)
+{
+    if (n > c_uart)
+        c_uart = n;
+    /* 读满上限且 bit9 仍置：FIFO 没排空，CPND 也不能写。只记「按 16 字节去排」的触顶。 */
+    if (cap >= 16 && n >= cap && (UART1CON & BIT(9))) {
+        if (c_uart_cap != 0xFFFF)
+            c_uart_cap++;
+    }
+}
+
+AT_ISR
+static void spi_uart_drain(u8 cap)
 {
     u16 free;
+    u8 n;
 
     if (cap == 0)
-        return 0;
+        return;
     free = (u16)(PT_RX_CAP - (u16)(rx_w - rx_r));
     if (free < PT_RX_POLL_MIN_FREE && cap > 1)
         cap = 1;
-    return uart1_poll_rx_cap(cap);
+    n = uart1_poll_rx_cap(cap);
+    note_uart_cap(n, cap);
 }
 
 /* 与 XFER 相同的字节抄法，不关着中断抄一整段。
-   BLK_DN 的 ARM 在 SPI FIQ 里执行，回复装好、PHY_INT 拉高之前出不去。
-   UART1 是低优先级，这段时间进不了 uart_isr。
-   每字节都排干（上限 64）时，blen=2016 最坏是 2016*64 次 DATA 读，人还在 FIQ 里。
-   主机等 INT 最多约 50ms，超时就发下一帧；从机还在抄，MISO 没有预装字节，读出来是 0。
-   每 16 字节排一次，一次最多 8 字节。16 次 SRAM 抄写远短于 921600 的一个字节时间，
-   FIFO 约 16 字节，来得及收，也不会回到「每字节清 CPND」的 +16。 */
+   BLK_DN 的 ARM 在 SPI FIQ 里执行。UART1 是低优先级，这段时间进不了 uart_isr。
+   每 16 个已落环的字节排一次，一次最多 16 字节，对准 FIFO 深度。
+   16 次 SRAM 读远短于 921600 的 16 个字节时间（约 174µs），FIFO 来得及空。
+   上限 8 时一次排不空，bit9 仍置、不写 CPND，后面整段 CRC 不再排，FIFO 溢出，
+   DATA 反复读到同一个字节，环里留下几十字节的重复。不是 SPI TX 改出来的。 */
 AT_SPI
 static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
 {
@@ -210,9 +217,9 @@ static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
     for (i = 0; i < n; i++) {
         dst[i] = rx_mem[(pos + i) & PT_RX_MASK];
         if ((i & 15) == 15)
-            note_uart_poll(spi_uart_poll(PT_SPI_UART_COPY_CAP));
+            spi_uart_drain(PT_SPI_UART_COPY_CAP);
     }
-    note_uart_poll(spi_uart_poll(PT_SPI_UART_COPY_CAP));
+    spi_uart_drain(PT_SPI_UART_COPY_CAP);
 }
 
 AT_SPI
@@ -402,8 +409,8 @@ void pt_dma_on_cs(u8 cs_high, u8 edge)
             dma_started = 1;
     }
     dma_cs_finish(cs_high);
-    /* 921600 一字节约 11µs。每拍收 1 字节就跟得上，又短于 SPI 这一拍。 */
-    note_uart_poll(spi_uart_poll(PT_SPI_UART_DMA_CAP));
+    /* 921600 一字节约 11µs。每拍只收 1 字节，短于 SPI 这一拍，也不把 FIFO 一次排空。 */
+    spi_uart_drain(PT_SPI_UART_DMA_CAP);
     if (!dma_on || dma_exit || !dma_started)
         return;
     if (!SPI_CS_IS_HIGH())
@@ -555,6 +562,7 @@ static void on_status(const spi_frame_t *in)
     spi_put_be32(b + 37, (u32)PT_FW_BUILD);
     spi_put_be16(b + 44, c_spi_reset);
     spi_put_be16(b + 46, c_blk_abort);
+    spi_put_be16(b + 48, c_uart_cap);
     up = co_tick_get() / 1000;
     if (up > 0xFFFFFF)
         up = 0xFFFFFF;
@@ -1159,7 +1167,19 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     armed = 1;
     arm_id = id;
     arm_len = blen;
-    arm_crc = spi_crc16_sram(0xFFFF, dn_bounce, blen);
+    /* 整段 CRC 不加排干时，921600 会在 FIQ 里灌满 16 字节 FIFO。64 字节切一刀。 */
+    arm_crc = 0xFFFF;
+    {
+        u16 off = 0;
+        while (off < blen) {
+            u16 chunk = (u16)(blen - off);
+            if (chunk > 64)
+                chunk = 64;
+            arm_crc = spi_crc16_sram(arm_crc, dn_bounce + off, chunk);
+            spi_uart_drain(PT_SPI_UART_COPY_CAP);
+            off = (u16)(off + chunk);
+        }
+    }
     dn_diag_push_arm(rx_ack, pos, blen, arm_crc);
     b[0] = SPI_BLK_PHASE_ARM;
     b[1] = SPI_BLK_ST_OK;
@@ -1324,7 +1344,7 @@ static void on_ctrl(const spi_frame_t *in)
     if (sub == SPI_CTRL_CLEAR) {
         flags = (u8)(flags & (u8)~(SPI_FL_RX_OVF | SPI_FL_UART_ERR));
         c_ok = c_size = c_crc = c_fmt = 0;
-        c_rx_drop = c_uart = c_blk_ok = c_blk_fail = 0;
+        c_rx_drop = c_uart = c_uart_cap = c_blk_ok = c_blk_fail = 0;
         c_rewind = c_hs_fail = c_spi_reset = c_blk_abort = 0;
         reply(SPI_CMD_CTRL, in->seq, b, 2);
         return;
@@ -1620,7 +1640,7 @@ void pt_poll(void)
     u32 now;
 
     /* DMA 等待在主循环里转。SPI FIQ 没占满的空隙也把 UART 排干。 */
-    note_uart_poll(uart1_poll_rx());
+    note_uart_cap(uart1_poll_rx(), 64);
     if (dma_t0_pend) {
         dma_t0 = co_tick_get();
         dma_t0_pend = 0;
