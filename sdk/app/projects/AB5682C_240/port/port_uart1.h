@@ -34,8 +34,11 @@ void uart1_send_str(const char *str);           //发字符串, 遇到 '\0' 结�
 u16  uart1_read(u8 *buf, u16 len);              //最多搬 len 字节, 返回实际搬到的字节数
 u16  uart1_rx_count(void);                      //缓冲里还有多少字节没搬走
 void uart1_rx_flush(void);                      //丢弃缓冲里所有还没搬走的数据
-/* SPI FIQ 里 UART 中断进不来。bit9 还在就读 UART1DATA，读到标志自己落下再清一次 CPND。
-   返回这次实际读到的字节数，没有数据返回 0。 */
+/* SPI FIQ 里 UART 中断进不来。bit9 还在就只读 UART1DATA，落到再写一次 CPND。
+   读满 cap 时 bit9 仍为 1 则不写 CPND，剩下的留给下一次。不要每字节写 CPND。
+   cap 为 0 直接返回。返回这次实际读到的字节数。 */
+u8 uart1_poll_rx_cap(u8 cap);
+/* 主循环追赶用，上限 64。SPI 字节中断和抄环不要走这个。 */
 u8 uart1_poll_rx(void);
 
 //把接收缓冲搬到空为止, 搬的时候顺手喂一份给解析层(挂过 uart1_parser_attach() 之后,

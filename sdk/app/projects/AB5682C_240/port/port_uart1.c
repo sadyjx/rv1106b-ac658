@@ -34,19 +34,22 @@ static void uart1_rx_handle(u8 *buf, u16 len)
    每读 1 字节就写 CPND，会把 pending 打掉；缓冲里剩下的字节要等下一字节进来才再置位。
    缓冲大约 16 字节，一次漏掉就是金标里固定的 +16。
    所以先连续读 DATA，直到 bit9 自己落下，最后再清一次 CPND。
-   没有 RX 计数寄存器（HSUART 才有 HSUT0FIFOCNT）。64 次封顶，避免标志卡死。
+   没有 RX 计数寄存器（HSUART 才有 HSUT0FIFOCNT）。
+   cap 封顶，避免标志卡死时把 SPI 从机拖死。读满 cap 而 bit9 还在，不写 CPND。
    返回本次读到的字节数。 */
 AT(.com_text.uart)
-u8 uart1_poll_rx(void)
+u8 uart1_poll_rx_cap(u8 cap)
 {
     u8 b;
     u8 n;
 
-    if (!(UART1CON & BIT(9)))
+    if (cap == 0 || !(UART1CON & BIT(9)))
         return 0;
+    if (cap > 64)
+        cap = 64;
     GLOBAL_INT_DISABLE();
     n = 0;
-    while ((UART1CON & BIT(9)) && n < 64) {
+    while ((UART1CON & BIT(9)) && n < cap) {
         b = (u8)UART1DATA;
         pt_uart_rx(&b, 1);
         n++;
@@ -55,6 +58,12 @@ u8 uart1_poll_rx(void)
         UART1CPND |= BIT(9);
     GLOBAL_INT_RESTORE();
     return n;
+}
+
+AT(.com_text.uart)
+u8 uart1_poll_rx(void)
+{
+    return uart1_poll_rx_cap(64);
 }
 
 void uart1_init(u32 baudrate)

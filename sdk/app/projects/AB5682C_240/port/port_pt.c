@@ -176,13 +176,32 @@ static void note_uart_poll(u8 n)
         c_uart = n;
 }
 
+/* SPI 临界区里的 UART 排干。环快满时最多 1 字节，好让从机先把 CS / 回复做完。
+   字节仍进 pt_uart_rx：环真满了记 rx_drop，不在这里把 FIFO 一次排空。 */
+#define PT_SPI_UART_COPY_CAP  8
+#define PT_SPI_UART_DMA_CAP   1
+#define PT_RX_POLL_MIN_FREE   32
+
+AT_ISR
+static u8 spi_uart_poll(u8 cap)
+{
+    u16 free;
+
+    if (cap == 0)
+        return 0;
+    free = (u16)(PT_RX_CAP - (u16)(rx_w - rx_r));
+    if (free < PT_RX_POLL_MIN_FREE && cap > 1)
+        cap = 1;
+    return uart1_poll_rx_cap(cap);
+}
+
 /* 与 XFER 相同的字节抄法，不关着中断抄一整段。
-   BLK_DN 的 ARM 在 SPI FIQ 里执行。UART1 是低优先级，这段时间进不了 uart_isr，
-   保持寄存器只有 1 字节。以前按 <=256 关中断抄：128 整段一次关完，2016 按 256
-   分段、段间恢复 PICCON，但人还在 FIQ 里，UART 仍然进不来。环上就留下大约 30 字节缺口。
-   主机 CRC 与 bounce 一致，缺口在抄进 bounce 时已经在，不是 TX DMA 改出来的。
-   blen=128 的撕裂在偏移 33，也不在分段边界上。
-   每抄 1 字节把挂起的 UART 字节收进环。正在抄的区间是已经落环的快照。 */
+   BLK_DN 的 ARM 在 SPI FIQ 里执行，回复装好、PHY_INT 拉高之前出不去。
+   UART1 是低优先级，这段时间进不了 uart_isr。
+   每字节都排干（上限 64）时，blen=2016 最坏是 2016*64 次 DATA 读，人还在 FIQ 里。
+   主机等 INT 最多约 50ms，超时就发下一帧；从机还在抄，MISO 没有预装字节，读出来是 0。
+   每 16 字节排一次，一次最多 8 字节。16 次 SRAM 抄写远短于 921600 的一个字节时间，
+   FIFO 约 16 字节，来得及收，也不会回到「每字节清 CPND」的 +16。 */
 AT_SPI
 static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
 {
@@ -190,8 +209,10 @@ static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
 
     for (i = 0; i < n; i++) {
         dst[i] = rx_mem[(pos + i) & PT_RX_MASK];
-        note_uart_poll(uart1_poll_rx());
+        if ((i & 15) == 15)
+            note_uart_poll(spi_uart_poll(PT_SPI_UART_COPY_CAP));
     }
+    note_uart_poll(spi_uart_poll(PT_SPI_UART_COPY_CAP));
 }
 
 AT_SPI
@@ -348,17 +369,8 @@ static u8 dma_count_moved(void)
 }
 
 AT_ISR
-void pt_dma_on_cs(u8 cs_high, u8 edge)
+static void dma_cs_finish(u8 cs_high)
 {
-    if (!dma_on)
-        return;
-    /* DMA 期间 SPI FIQ 占着高优先级，uart_isr 进不来。只往环尾追加，不碰 bounce。 */
-    note_uart_poll(uart1_poll_rx());
-    /* GO 之后 CS 本来就是高。没见过本块的下降、计数也没动，就还停在 armed。 */
-    if (!dma_started) {
-        if (edge || !cs_high || dma_count_moved())
-            dma_started = 1;
-    }
     if (!dma_started)
         return;
     /* 块已经开始。PHY_INT 拉低，等真正的回复装好再拉高。 */
@@ -374,6 +386,29 @@ void pt_dma_on_cs(u8 cs_high, u8 edge)
     if (!dma_exit)
         dma_exit = dma_done ? 1 : 2;
     dma_hw_byte();
+}
+
+AT_ISR
+void pt_dma_on_cs(u8 cs_high, u8 edge)
+{
+    if (!dma_on)
+        return;
+    /* GO 之后 CS 本来就是高。没见过本块的下降、计数也没动，就还停在 armed。
+       先看 CS，再排 UART。1MHz 一拍约 8µs；以前在采样 CS 之后、判断之前
+       最多读 64 字 UART，上升沿落在排空里。完成标志被清掉后不再进中断，
+       dma_on 停住，PHY_INT 一直为低。主机改发控制帧时从机还在 DMA，MISO 为 0。 */
+    if (!dma_started) {
+        if (edge || !cs_high || dma_count_moved())
+            dma_started = 1;
+    }
+    dma_cs_finish(cs_high);
+    /* 921600 一字节约 11µs。每拍收 1 字节就跟得上，又短于 SPI 这一拍。 */
+    note_uart_poll(spi_uart_poll(PT_SPI_UART_DMA_CAP));
+    if (!dma_on || dma_exit || !dma_started)
+        return;
+    if (!SPI_CS_IS_HIGH())
+        return;
+    dma_cs_finish(1);
 }
 
 /* proto_arm_int 在关中断时调用。sync_rx_end / spi_flow_rx_unsent 在 Flash，不能再调。 */
