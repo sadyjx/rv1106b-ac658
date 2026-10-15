@@ -445,10 +445,14 @@ static void on_xfer(const spi_frame_t *in)
     {
         u16 i;
         u32 pos = rx_idx_u32(flow.rx_next);
+        if (nsend && rx_dn_phys == RX_DN_IDX_INVALID)
+            rx_dn_phys = (u16)pos;
         for (i = 0; i < nsend; i++)
             out[7 + i] = rx_mem[(pos + i) & PT_RX_MASK];
     }
     spi_flow_rx_emit(&flow, nsend, nsend ? 1 : 0);
+    if (nsend && rx_dn_phys != RX_DN_IDX_INVALID)
+        rx_dn_phys = (u16)(rx_dn_phys + nsend);
     spi_put_be16(out + 5, spi_flow_rx_unsent(&flow));
     reply(SPI_CMD_XFER, in->seq, out, (u16)(SPI_XFER_RX_HDR + nsend));
 }
@@ -1064,7 +1068,16 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     blen = spi_flow_rx_unsent(&flow);
     if (blen > max_len)
         blen = max_len;
-    pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : rx_idx_u32(flow.rx_next);
+    {
+        u32 logical = rx_idx_u32(flow.rx_next);
+        /* XFER used to advance rx_next without rx_dn_phys, so a later short
+           tail block replayed or skipped ring bytes and the MIPRD len window
+           ran into OK/URC. Trust the logical cursor when they disagree. */
+        if (rx_dn_phys != RX_DN_IDX_INVALID &&
+            (u32)(rx_dn_phys & PT_RX_MASK) != (logical & PT_RX_MASK))
+            rx_dn_phys = RX_DN_IDX_INVALID;
+        pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : logical;
+    }
     if (blen > (PT_DN_BOUNCE - 1))
         blen = (u16)(PT_DN_BOUNCE - 1);
     if (blen == 0) {
