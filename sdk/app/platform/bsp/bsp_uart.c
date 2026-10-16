@@ -49,19 +49,20 @@ void uart_isr(void)
 
 #if UART1_MODULE_EN             //uart1_rx
 #if PT_UART1_RX_POLL
-    if(UART1CON & BIT(9)){
+    if (((UART1CON >> 11) & 7) > 0) {
         UART1CPND |= BIT(9);
-
         uart_read_data = UART1DATA;
         uart_buf = uart_read_data & 0xff;
         if (uart_isr_rece_callback[UART1 - 1]) {
             uart_isr_rece_callback[UART1 - 1]((uint8_t *)&uart_buf, sizeof(uart_buf));
         }
+    } else if (UART1CON & BIT(9)) {
+        UART1CPND |= BIT(9);
     }
 #else
-    /* 手册第 9 章 p.68：RX_BCNT[13:11] 为 0..4。CRXPND（CPND bit9）在计数非 0 时减 1。
-       只读 DATA 不弹出。a77fe546 每中断读 4 次再清一次，632=158×4，
-       原始 8 字节是 B2×4 EF×4。pull_ok 要相邻的 'O''K'，重复后对不上。 */
+    /* 手册第 9 章 p.68：RX_BCNT[13:11] 为 0..4。CRXPND（CPND bit9）仅在计数非 0 时减 1。
+       读 DATA 不弹出。RX_BCNT=0 时 DATA 仍是上一字节。bit9 单独置位也不能读。
+       只在 RX_BCNT>0 时：CRXPND 一次，再读 DATA 一次。计数为 0 只清粘住的 bit9。 */
     if ((UART1CON & BIT(9)) || (UART1CON & BIT(15)) || ((UART1CON >> 11) & 7)) {
         uint8_t tmp[4];
         uint8_t n = 0;
@@ -71,22 +72,14 @@ void uart_isr(void)
         while (n < 4) {
             uint32_t con = UART1CON;
             uint8_t bcnt = (uint8_t)((con >> 11) & 7);
-            uint8_t bcnt2;
 
-            if ((con & BIT(9)) == 0 && bcnt == 0)
-                break;
-            UART1CPND |= BIT(9);
-            tmp[n++] = (uint8_t)UART1DATA;
-            con = UART1CON;
-            bcnt2 = (uint8_t)((con >> 11) & 7);
-            /* bcnt 已到 0 但 bit9 仍在：标志没跟着 FIFO 落。再读 DATA 会把
-               刚才那一字节再推进环。只清一次 CPND，不再读。 */
-            if (bcnt2 == 0 && (con & BIT(9))) {
-                UART1CPND |= BIT(9);
+            if (bcnt == 0) {
+                if (con & BIT(9))
+                    UART1CPND |= BIT(9);
                 break;
             }
-            if (bcnt2 == bcnt && bcnt == 0 && (con & BIT(9)))
-                break;
+            UART1CPND |= BIT(9);
+            tmp[n++] = (uint8_t)UART1DATA;
         }
         if (n && uart_isr_rece_callback[UART1 - 1])
             uart_isr_rece_callback[UART1 - 1](tmp, n);

@@ -27,10 +27,9 @@ static void uart1_rx_handle(u8 *buf, u16 len)
     (void)uart1_rx_wr;
 }
 
-/* 手册第 9 章 p.68：RX_BCNT 最多 4。读 DATA 不弹出，CPND bit9 才把计数减 1。
-   先读 4 次再清一次会把同一字节写 4 遍。每字节：清一次，再读一次。
-   计数没减并且 bit9 还在就停，避免把保持寄存器重复推进环。
-   cap 封顶。返回本次读到的字节数。 */
+/* 手册第 9 章 p.68：RX_BCNT 为 0..4。CRXPND 只在计数非 0 时减 1。读 DATA 不弹出。
+   RX_BCNT=0 时 DATA 是上一字节，bit9 仍置也不能读。
+   每字节：RX_BCNT>0 才 CRXPND 一次再读 DATA 一次。计数为 0 只清 bit9。 */
 AT(.com_text.uart)
 u8 uart1_poll_rx_cap(u8 cap)
 {
@@ -48,25 +47,18 @@ u8 uart1_poll_rx_cap(u8 cap)
     while (n < cap) {
         u32 con = UART1CON;
         u8 bcnt = (u8)((con >> 11) & 7);
-        u8 bcnt2;
 
-        if ((con & BIT(9)) == 0 && bcnt == 0)
-            break;
         if (con & BIT(15))
             UART1CPND |= BIT(15);
+        if (bcnt == 0) {
+            if (con & BIT(9))
+                UART1CPND |= BIT(9);
+            break;
+        }
         UART1CPND |= BIT(9);
         b = (u8)UART1DATA;
         pt_uart_rx(&b, 1);
         n++;
-        con = UART1CON;
-        bcnt2 = (u8)((con >> 11) & 7);
-        /* bcnt 已到 0 但 bit9 仍在就停，并再清一次。否则下一圈把保持寄存器再读一遍。 */
-        if (bcnt2 == 0 && (con & BIT(9))) {
-            UART1CPND |= BIT(9);
-            break;
-        }
-        if (bcnt2 == bcnt && bcnt == 0 && (con & BIT(9)))
-            break;
     }
     GLOBAL_INT_RESTORE();
     return n;

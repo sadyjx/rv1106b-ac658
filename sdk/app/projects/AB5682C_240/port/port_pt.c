@@ -287,8 +287,7 @@ static void spi_uart_drain_one(void)
         c_uart = n;
 }
 
-/* 16 字 FIFO。第一片读的过程里最多再进来一片。两片后 bit9 仍在，
-   就是标志没跟着 FIFO 落，继续读会把 DATA 重复推进环。清一次 CPND。 */
+/* 预算用尽且 bit9 仍置：RX_BCNT 已是 0 才清 bit9。计数还在就不能 CRXPND，否则丢掉未读字节。 */
 #define PT_UART_DRAIN_MAX  2
 
 /* stop_on_cs：抄环/CRC 在 SPI FIQ 里。CS 已经再次拉低就不要再排，把 CPU 还给从机。 */
@@ -307,7 +306,7 @@ static void spi_uart_drain_slices(u8 stop_on_cs)
             if (!SPI_CS_IS_HIGH())
                 break;
         }
-        if (!(UART1CON & BIT(9)))
+        if (!(UART1CON & BIT(9)) && ((UART1CON >> 11) & 7) == 0)
             break;
         n = uart1_poll_rx_cap(PT_UART_SLICE);
         used++;
@@ -320,7 +319,9 @@ static void spi_uart_drain_slices(u8 stop_on_cs)
         c_uart_slices = used;
     if (used == PT_UART_DRAIN_MAX && (UART1CON & BIT(9))) {
         u8 ph = pt_phase;
-        UART1CPND |= BIT(9);
+        /* RX_BCNT>0 时 CRXPND 会丢掉还没读的字节。计数已经是 0 才清粘住的 bit9。 */
+        if (((UART1CON >> 11) & 7) == 0)
+            UART1CPND |= BIT(9);
         if (ph > PT_PH_CRC)
             ph = PT_PH_IDLE;
         if (c_uart_cap != 0xFFFF)
