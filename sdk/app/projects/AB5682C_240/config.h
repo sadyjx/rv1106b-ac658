@@ -134,7 +134,7 @@
    中断号 14，手册 p.8。SPI/BT 已是 FIQ，同级再挂一条 FIQ 不会跑。
    4b914d76 只挂了普通 IRQ、主循环不读，握手 354s 环计数仍是 0。 */
 #ifndef PT_UART1_RX_POLL
-#define PT_UART1_RX_POLL                1
+#define PT_UART1_RX_POLL                0
 #endif
 #define SPI_DEMO_EN                     0                       //是否跑 SPI1 独立示例(spi_master_test()/spi_slave_test(), 都是死循环, **单点联调用**)。**0 = 不跑: 从机并进 app_loop(), 和上云共用一个主循环**(每轮 spi_slave_drain() + spi_slave_log())。1 = 开机后死在示例里, 而它在 main.c 里排在 UART1_EN 前面, 两个同时为 1 时只有 SPI 会跑(单测 SPI 时建议顺手把 UART1_EN 置 0, 免得看日志时犯迷糊)
 //SPI 点对点: 两块一样的板子, 一块当主机一块当从机。**烧录前只改下面 SPI_DEMO_ROLE 这一行**
