@@ -170,7 +170,7 @@ v1 实现在 `mqtt_client.c` 的 `ipr_switch_busy()` / `ipr_local_baud()`，开�
 
 行回调里，`ipr_st` 为 1~4 时，`OK` 置 `ipr_ok`，`ERROR` / CME / CMS 置 `ipr_err`，行内含 `+IPR:` 也会把该行打出来，但不单独当成功。
 
-**v2（`feat/passthrough-v2` 的 `port_pt.c`，`handshake()` / `PT_BOOT_MS`）仍由 658 做这一步，1106 不要再发 `AT+IPR`。** v2 的节奏和 v1 不完全相同，以 v2 源码为准：上电等 4000 ms；115200 发 `AT`；看到 `OK` 后发 `AT+IPR=921600` 并在 `OK` 后把本地 UART 切到 921600，再发 `AT` 确认；115200 超过 1500 ms 没有 `OK` 则直接把本地改成 921600 再探一次 `AT`；失败则 `modem_state=4`。v2 只在字节流里认连续的 `O``K`，不再用 `at_parser`。握手完成后 658 不再解析 AT。
+**v2（`port_pt.c` 的 `handshake()`）仍由 658 做这一步，1106 默认不要再发 `AT+IPR`。** 默认目标是 `UART1_IPR_TARGET=460800`，不是 921600。选定理由：`e95f56fe` 上 460800、SPI 4 MHz 透传，64KB×3 与 256KB 的 md5 匹配、`rx_drop=0`，`kbps_read` 为 25.87～31.06（≥20 KiB/s）；同文件在 921600 上 md5 不匹配。上电等 4000 ms；115200 发 `AT`；看到 `OK` 后发 `AT+IPR=460800`，OK 后再把本地 UART 切到 460800 并确认。115200 超时则先探 460800，再探 921600（模组可能停在旧速率），探到后仍再拉回 460800。460800 确认失败才退到 `UART1_IPR_ALT=921600`。显式切回 921600：CTRL sub 2 `SET_BAUD`，或主机 `AC658_UART_BAUD=921600` / `--uart-baud 921600`。v2 只在字节流里认连续的 `O``K`。握手完成后 658 不再解析 AT。
 
 ---
 
@@ -308,7 +308,7 @@ AT+MQTTPUB=0,"<topic>",<qos>,0,0,<payload_len>,"<payload>"\r
 - `mqtt_sub(topic, qos)`：`AT+MQTTSUB`，等 `suback` 的 `code < 128`。断线重连后必须再订。v1 下行主题是 `watch/ab5682c/down`，QoS 0。
 - `mqtt_pub(topic, payload, qos)`：优先用手册 §3.5 的数据模式。先写 `msg_len`，再在字节流里匹配 `>`：匹配前跳过 CR、LF、空格和 Tab，`>` 后的空格也吃掉，然后写原始载荷。板上抓到的提示是 `0D 0A 3E 20`，不能按行等。这样不受 `"` 和 `\` 限制。若仍用内联引号，就保持 v1 的可打印 ASCII 限制，并保证 `msg_len` 与字节数一致。两条之间至少隔 300 ms。QoS 0 以 `+MQTTPUB:` 为成功，3 s 无回执记失败。上行主题 v1 是 `watch/ab5682c/data`。十六进制收发用 `AT+MQTTCFG="encoding",<id>,<input_format>[,<output_format>]`，不要写成 `"input_format"`。
 - `mqtt_csq()`：`AT+CSQ`，解析 `+CSQ: <rssi>,<ber>`。v1 是连接成功后每 10 s 一次，不阻塞发布。
-- 开机不要在 1106 上做 115200 / `AT+IPR=921600`。等 658 的 v2 `STATUS` 里模组就绪再发业务 AT。
+- 开机不要在 1106 上做 115200 / `AT+IPR`。默认速率由 658 握手到 460800。切 921600 只用 `AC658_UART_BAUD=921600` 或 `--uart-baud 921600`。等 `STATUS` 里模组就绪再发业务 AT。
 
 ---
 

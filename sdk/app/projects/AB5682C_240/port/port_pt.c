@@ -1830,12 +1830,13 @@ static void hs_give_up(void)
     }
 }
 
-/* AT+IPR=<rate>：AT_Commands_Reference_Guide_4G_Series_V2.0.7.pdf §3.20 p.37。
-   <rate> 含 460800 与 921600。结果码发出后新速率才生效，所以先等 OK 再改本地 UART。
+/* 默认 AT+IPR 目标是 UART1_IPR_TARGET（460800），不是 921600。
+   e95f56fe：460800 透传 64KB×3、256KB md5 匹配且 rx_drop=0，kbps_read≥20。
+   921600 只在确认失败时退到 UART1_IPR_ALT，或主机 CTRL SET_BAUD 显式切换。
+   AT+IPR：AT_Commands_Reference_Guide_4G_Series_V2.0.7.pdf §3.20 p.37。
+   结果码发出后新速率才生效，所以先等 OK 再改本地 UART。
    p.38 只写 ML307X/Y 的 AT+IPR=0 重启后生效。非 0 掉电是否保存，该节没写。
-   上电路径因此三条都探：115200（上电/自动波特），460800（本次目标，或上次已切过去），
-   921600（旧固件留在模组上的速率）。460800 确认失败就发 AT+IPR=921600 退回去。
-   主机也可以在链路起来后用 CTRL SET_BAUD(921600) 切回。 */
+   上电路径三条都探：115200，460800，921600（旧速率）。探到后仍拉回 460800。 */
 #define PT_BAUD_SAFE    115200u
 
 static void hs_ready(void)
@@ -1897,12 +1898,12 @@ static void handshake(void)
         /* 2：460800 上确认 AT。3：115200 无应答，模组已经在 460800。 */
         if (hs_step == 2 || hs_step == 3)
             hs_ready();
-        /* 4：探到旧的 921600。再试一次升到 460800，失败就留在 921600。 */
+        /* 4：探到旧的 UART1_IPR_ALT。再试一次升到 460800，失败就留在 ALT。 */
         else if (hs_step == 4)
             hs_ipr(UART1_IPR_TARGET, 5);
-        /* 6：AT+IPR=921600 的 OK。7/8：恢复速率上的确认 AT。 */
+        /* 6：AT+IPR=UART1_IPR_ALT 的 OK。7/8：恢复速率上的确认 AT。 */
         else if (hs_step == 6)
-            hs_at_baud(921600, 7);
+            hs_at_baud(UART1_IPR_ALT, 7);
         else if (hs_step == 7 || hs_step == 8)
             hs_ready();
         return;
@@ -1914,15 +1915,15 @@ static void handshake(void)
         return;
     }
     if (hs_step == 3) {
-        hs_at_baud(921600, 4);
+        hs_at_baud(UART1_IPR_ALT, 4);
         return;
     }
     if (hs_step == 5) {
-        hs_at_baud(921600, 7);
+        hs_at_baud(UART1_IPR_ALT, 7);
         return;
     }
     if (hs_step == 1 || hs_step == 2) {
-        hs_ipr(921600, 6);
+        hs_ipr(UART1_IPR_ALT, 6);
         return;
     }
     if (hs_step == 4 || hs_step == 6) {

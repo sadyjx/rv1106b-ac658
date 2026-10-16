@@ -120,13 +120,18 @@
 #define UART1_EN                        1                       //是否跑串口1测试(TX=PB7, RX=PB6)。1:开机后死在 uart1_at_test() 里(周期性发 AT 给 ML307Y, 模块的回话转发到调试串口), 不会进 func_run。和 WS2812_DEMO_EN 同时为 1 时只有 UART1 会跑
 //1: 每次上电先用 115200 发 AT。收到 OK 后再 AT+IPR 切到 UART1_IPR_TARGET。
 //   0: 一直 115200。
-//   目标 460800。出处：AT_Commands_Reference_Guide_4G_Series_V2.0.7.pdf
+//   默认目标 460800，不上 921600。
+//   理由：e95f56fe 上 460800、4 MHz 透传，64KB×3 与 256KB md5 匹配、rx_drop=0，
+//   kbps_read 25.87～31.06（≥20 KiB/s）。921600 同文件 md5 不匹配。
+//   出处：AT_Commands_Reference_Guide_4G_Series_V2.0.7.pdf
 //   §3.20 p.37，<rate> 含 460800、921600；本条结果码之后生效。
 //   p.38 只写 ML307X/Y 的 AT+IPR=0 要重启才生效。非 0 掉电是否保存，该节没写。
 //   握手因此不假设保存：115200 不通先探 460800，再探 921600，最后回到 115200。
-//   AT+IPR=460800 失败则改发 AT+IPR=921600。主机 CTRL SET_BAUD(921600) 也可切回。
+//   探到 921600 仍再发 AT+IPR=460800。确认失败才退到 UART1_IPR_ALT。
+//   显式切回：主机 CTRL SET_BAUD(921600)，或 AC658_UART_BAUD=921600 / --uart-baud 921600。
 #define UART1_IPR_SWITCH_EN             1
 #define UART1_IPR_TARGET                460800
+#define UART1_IPR_ALT                   921600
 /* 0: 向量 14 普通 IRQ（sys_irq_init pr=0，不升 FIQ）+ 握手阶段主循环再读 4 字节。
    1: 只走主循环轮询，ISR 恢复成先清 CPND 再读 1 字节。
    UART1 没有 DMA 地址（sfr.h 只有 CON/CPND/BAUD/DATA）。
