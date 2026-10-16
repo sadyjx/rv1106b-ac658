@@ -59,19 +59,29 @@ void uart_isr(void)
         }
     }
 #else
-    /* 4 字节缓冲。bit9 还在就继续读，读完再清 RXPND。每字节清一次会把剩下的字节留到下一字节。 */
-    if ((UART1CON & BIT(9)) || (UART1CON & BIT(15))) {
+    /* 手册第 9 章 p.68：RX_BCNT[13:11] 为 0..4。CRXPND（CPND bit9）在计数非 0 时减 1。
+       只读 DATA 不弹出。a77fe546 每中断读 4 次再清一次，632=158×4，
+       原始 8 字节是 B2×4 EF×4。pull_ok 要相邻的 'O''K'，重复后对不上。 */
+    if ((UART1CON & BIT(9)) || (UART1CON & BIT(15)) || ((UART1CON >> 11) & 7)) {
         uint8_t tmp[4];
         uint8_t n = 0;
 
         if (UART1CON & BIT(15))
             UART1CPND |= BIT(15);
-        while ((UART1CON & BIT(9)) && n < 4) {
-            tmp[n++] = (uint8_t)UART1DATA;
-        }
-        /* 读满 4 字节后 bit9 仍在：清一次，避免空标志把 FIQ 卡死。剩下的字节等下一字节再读。 */
-        if (!(UART1CON & BIT(9)) || n == 4)
+        while (n < 4) {
+            uint32_t con = UART1CON;
+            uint8_t bcnt = (uint8_t)((con >> 11) & 7);
+            uint8_t bcnt2;
+
+            if ((con & BIT(9)) == 0 && bcnt == 0)
+                break;
             UART1CPND |= BIT(9);
+            tmp[n++] = (uint8_t)UART1DATA;
+            con = UART1CON;
+            bcnt2 = (uint8_t)((con >> 11) & 7);
+            if (bcnt2 == bcnt && bcnt == 0 && (con & BIT(9)))
+                break;
+        }
         if (n && uart_isr_rece_callback[UART1 - 1])
             uart_isr_rece_callback[UART1 - 1](tmp, n);
     }

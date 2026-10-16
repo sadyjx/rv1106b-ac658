@@ -1748,10 +1748,17 @@ static int pull_ok(void)
 {
     u16 n = 0;
     int got = 0;
+    u8 prev = 0;
+    u8 seen = 0;
     while (rx_r != rx_w) {
         u8 ch = rx_mem[rx_r & PT_RX_MASK];
         rx_r++;
         n++;
+        /* 同一字节连着出现是保持寄存器被读了多遍，不是 AT 里的第二个字符。 */
+        if (seen && ch == prev)
+            continue;
+        seen = 1;
+        prev = ch;
         if (hs_ok == 0 && ch == 'O')
             hs_ok = 1;
         else if (hs_ok == 1 && ch == 'K')
@@ -1769,6 +1776,10 @@ static int pull_ok(void)
 
 static void hs_send(const char *s)
 {
+    /* 换速前环里的字节是旧波特率下的半帧，不能拿来对 OK。 */
+    rx_r = rx_w;
+    flow.rx_base = flow.rx_next = flow.rx_end = 0;
+    rx_dn_phys = RX_DN_IDX_INVALID;
     uart1_send_str(s);
     hs_at = co_tick_get();
     hs_ok = 0;

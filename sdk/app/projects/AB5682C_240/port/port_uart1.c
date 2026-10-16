@@ -27,35 +27,42 @@ static void uart1_rx_handle(u8 *buf, u16 len)
     (void)uart1_rx_wr;
 }
 
-/* SDK 的 uart_isr 在中断里只处理 1 字节：先写 UART1CPND bit9，再读一次 UART1DATA。
-   那是给「退出中断后硬件会再次置位」用的。
-   这里跑在 SPI FIQ 里，低优先级 uart_isr 不会接着进来。
-   UART1CON bit9 在接收缓冲非空时保持为 1，读 UART1DATA 弹出 1 字节，本身不清 bit9。
-   每读 1 字节就写 CPND，会把 pending 打掉；缓冲里剩下的字节要等下一字节进来才再置位。
-   缓冲大约 16 字节，一次漏掉就是金标里固定的 +16。
-   所以先连续读 DATA，直到 bit9 自己落下，最后再清一次 CPND。
-   没有 RX 计数寄存器（HSUART 才有 HSUT0FIFOCNT）。
-   cap 封顶，避免标志卡死时把 SPI 从机拖死。读满 cap 而 bit9 还在，不写 CPND。
-   返回本次读到的字节数。 */
+/* 手册第 9 章 p.68：RX_BCNT 最多 4。读 DATA 不弹出，CPND bit9 才把计数减 1。
+   先读 4 次再清一次会把同一字节写 4 遍。每字节：清一次，再读一次。
+   计数没减并且 bit9 还在就停，避免把保持寄存器重复推进环。
+   cap 封顶。返回本次读到的字节数。 */
 AT(.com_text.uart)
 u8 uart1_poll_rx_cap(u8 cap)
 {
     u8 b;
     u8 n;
 
-    if (cap == 0 || !(UART1CON & BIT(9)))
+    if (cap == 0)
         return 0;
     if (cap > 64)
         cap = 64;
+    if (!(UART1CON & BIT(9)) && ((UART1CON >> 11) & 7) == 0)
+        return 0;
     GLOBAL_INT_DISABLE();
     n = 0;
-    while ((UART1CON & BIT(9)) && n < cap) {
+    while (n < cap) {
+        u32 con = UART1CON;
+        u8 bcnt = (u8)((con >> 11) & 7);
+        u8 bcnt2;
+
+        if ((con & BIT(9)) == 0 && bcnt == 0)
+            break;
+        if (con & BIT(15))
+            UART1CPND |= BIT(15);
+        UART1CPND |= BIT(9);
         b = (u8)UART1DATA;
         pt_uart_rx(&b, 1);
         n++;
+        con = UART1CON;
+        bcnt2 = (u8)((con >> 11) & 7);
+        if (bcnt2 == bcnt && bcnt == 0 && (con & BIT(9)))
+            break;
     }
-    if (n && !(UART1CON & BIT(9)))
-        UART1CPND |= BIT(9);
     GLOBAL_INT_RESTORE();
     return n;
 }
