@@ -287,7 +287,7 @@ static void spi_uart_drain_one(void)
         c_uart = n;
 }
 
-/* 预算用尽且 bit9 仍置：RX_BCNT 已是 0 才清 bit9。计数还在就不能 CRXPND，否则丢掉未读字节。 */
+/* 预算用尽且 bit9 仍置：交给 uart1_rx_clear_sticky。计数不是 0 它不会 CRXPND。 */
 #define PT_UART_DRAIN_MAX  2
 
 /* stop_on_cs：抄环/CRC 在 SPI FIQ 里。CS 已经再次拉低就不要再排，把 CPU 还给从机。 */
@@ -319,9 +319,7 @@ static void spi_uart_drain_slices(u8 stop_on_cs)
         c_uart_slices = used;
     if (used == PT_UART_DRAIN_MAX && (UART1CON & BIT(9))) {
         u8 ph = pt_phase;
-        /* RX_BCNT>0 时 CRXPND 会丢掉还没读的字节。计数已经是 0 才清粘住的 bit9。 */
-        if (((UART1CON >> 11) & 7) == 0)
-            UART1CPND |= BIT(9);
+        uart1_rx_clear_sticky();
         if (ph > PT_PH_CRC)
             ph = PT_PH_IDLE;
         if (c_uart_cap != 0xFFFF)
@@ -1516,7 +1514,7 @@ static void put_fw_info(u8 *p)
 static void on_ctrl(const spi_frame_t *in)
 {
     u8 sub;
-    u8 b[40];
+    u8 b[SPI_PAYLOAD_MAX];
     u32 baud;
 
     if (in->len < 1) {
@@ -1673,7 +1671,10 @@ static void on_ctrl(const spi_frame_t *in)
             spi_put_be32(b + 26, PICPR);
             memcpy(b + 30, uart_raw, 8);
             b[38] = uart_raw_n;
-            reply(SPI_CMD_CTRL, in->seq, b, 39);
+            /* [39..42] 读 DATA 次数，[43..46] bcnt=0 且 bit9 仍置的次数。 */
+            spi_put_be32(b + 39, uart1_rx_pop_cnt());
+            spi_put_be32(b + 43, uart1_rx_bcnt0_bit9_cnt());
+            reply(SPI_CMD_CTRL, in->seq, b, 47);
             return;
         }
         if (slot == 0xFE) {
@@ -2074,9 +2075,8 @@ void pt_poll(void)
 {
     u32 now;
 
-    /* 轮询回退：主循环排空，ISR 仍是先清 CPND 再读 1 字节。
-       中断模式：握手（modem!=3）每圈再读最多 4 字节。4b914d76 只靠 IRQ，
-       354s 内 rx 计数为 0。就绪后只留 IRQ 和 SPI FIQ 里的排空。 */
+    /* 握手（modem!=3）主循环再读最多 4 字节。就绪后只留 IRQ、BT 钩子和 SPI FIQ。
+       三条路都进 uart1_poll_rx_cap：RX_BCNT>0 才读 DATA，读完再 CRXPND。 */
     {
         u32 before = uart_rx_bytes;
 #if PT_UART1_RX_POLL

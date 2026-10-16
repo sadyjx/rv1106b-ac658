@@ -27,14 +27,42 @@ static void uart1_rx_handle(u8 *buf, u16 len)
     (void)uart1_rx_wr;
 }
 
-/* 手册第 9 章 p.68：RX_BCNT 为 0..4。CRXPND 只在计数非 0 时减 1。读 DATA 不弹出。
-   RX_BCNT=0 时 DATA 是上一字节，bit9 仍置也不能读。
-   每字节：RX_BCNT>0 才 CRXPND 一次再读 DATA 一次。计数为 0 只清 bit9。 */
+/* 读 DATA 的次数，以及 bcnt=0 且 bit9 仍置的次数。CTRL9 0xFD 末尾两个 u32。 */
+static volatile u32 uart1_rx_pop_n;
+static volatile u32 uart1_bcnt0_bit9_n;
+
+/* PICCON bit0 是 IRQ，bit2 是 FIQ。只关 bit0 时 SPI FIQ 仍能插进来再读一次 DATA。 */
+AT(.com_text.uart)
+static u32 uart1_rx_mask(void)
+{
+    u32 saved = PICCON & (BIT(0) | BIT(2));
+
+    PICCONCLR = BIT(0) | BIT(2);
+    asm volatile("" ::: "memory");
+    return saved;
+}
+
+AT(.com_text.uart)
+static void uart1_rx_unmask(u32 saved)
+{
+    asm volatile("" ::: "memory");
+    PICCONSET = saved;
+}
+
+/* 手册第 9 章 p.68：
+   RX_BCNT[13:11] 为 0..4，0 表示没有数据。
+   CRXPND（CPND bit9）只在 RX_BCNT 非 0 时把计数减 1。
+   读 DATA 取接收缓冲，不减计数。RX_BCNT=0 时 DATA 仍是上一字节。
+   正确顺序：
+     bcnt = RX_BCNT
+     if bcnt == 0: 不读 DATA；bit9 仍置且再读仍是 0 才 CRXPND 清挂起
+     else: b = DATA; CRXPND          // 先读这一字节，再弹出 1 */
 AT(.com_text.uart)
 u8 uart1_poll_rx_cap(u8 cap)
 {
     u8 b;
     u8 n;
+    u32 saved;
 
     if (cap == 0)
         return 0;
@@ -42,7 +70,7 @@ u8 uart1_poll_rx_cap(u8 cap)
         cap = 64;
     if (!(UART1CON & BIT(9)) && ((UART1CON >> 11) & 7) == 0)
         return 0;
-    GLOBAL_INT_DISABLE();
+    saved = uart1_rx_mask();
     n = 0;
     while (n < cap) {
         u32 con = UART1CON;
@@ -51,17 +79,47 @@ u8 uart1_poll_rx_cap(u8 cap)
         if (con & BIT(15))
             UART1CPND |= BIT(15);
         if (bcnt == 0) {
-            if (con & BIT(9))
-                UART1CPND |= BIT(9);
+            if (con & BIT(9)) {
+                if (uart1_bcnt0_bit9_n != 0xFFFFFFFFu)
+                    uart1_bcnt0_bit9_n++;
+                if (((UART1CON >> 11) & 7) == 0)
+                    UART1CPND |= BIT(9);
+                else
+                    continue;
+            }
             break;
         }
-        UART1CPND |= BIT(9);
         b = (u8)UART1DATA;
+        UART1CPND |= BIT(9);
+        if (uart1_rx_pop_n != 0xFFFFFFFFu)
+            uart1_rx_pop_n++;
         pt_uart_rx(&b, 1);
         n++;
     }
-    GLOBAL_INT_RESTORE();
+    uart1_rx_unmask(saved);
     return n;
+}
+
+AT(.com_text.uart)
+void uart1_rx_clear_sticky(void)
+{
+    u32 saved = uart1_rx_mask();
+
+    if (((UART1CON >> 11) & 7) == 0 && (UART1CON & BIT(9))) {
+        if (((UART1CON >> 11) & 7) == 0)
+            UART1CPND |= BIT(9);
+    }
+    uart1_rx_unmask(saved);
+}
+
+u32 uart1_rx_pop_cnt(void)
+{
+    return uart1_rx_pop_n;
+}
+
+u32 uart1_rx_bcnt0_bit9_cnt(void)
+{
+    return uart1_bcnt0_bit9_n;
 }
 
 AT(.com_text.uart)

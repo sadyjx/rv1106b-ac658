@@ -133,7 +133,7 @@
 #define UART1_IPR_TARGET                460800
 #define UART1_IPR_ALT                   921600
 /* 0: 向量 14 普通 IRQ（sys_irq_init pr=0，不升 FIQ）+ 握手阶段主循环再读 4 字节。
-   1: 只走主循环轮询，ISR 恢复成先清 CPND 再读 1 字节。
+   1: 主循环也排空。两条路和 SPI FIQ 都进 uart1_poll_rx_cap，不再另写一套先清 CPND 的读法。
    UART1 没有 DMA 地址（sfr.h 只有 CON/CPND/BAUD/DATA）。
    手册第 9 章 p.68：RX_BCNT[13:11] 最多 4 字节，RXPND bit9，RXIE bit2。
    中断号 14，手册 p.8。SPI/BT 已是 FIQ，同级再挂一条 FIQ 不会跑。
