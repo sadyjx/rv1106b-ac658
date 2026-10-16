@@ -197,6 +197,78 @@ static void tx_copy_wrap(const u8 *p, u16 n)
 #define PT_UART_SLICE_MAX  4
 #define PT_SPI_UART_DMA_CAP 1
 
+/* 溢出发生时 CPU 在哪。0 空闲，1 SPI DMA，2 抄环，3 CRC。
+   UART 中断里只加计数、抄游标，不调 co_tick_get（它在 Flash）。 */
+#define PT_PH_IDLE  0
+#define PT_PH_DMA   1
+#define PT_PH_COPY  2
+#define PT_PH_CRC   3
+#define PT_WL_N     16
+
+static volatile u8 pt_phase;
+static u16 c_drop_ph[4];
+static u16 c_ucap_ph[4];
+static u16 peak_used, peak_unsent;
+static u8  fd_valid, fd_phase, fd_tick_pend;
+static u32 fd_tick;
+static u16 fd_rx_w, fd_rx_r, fd_base, fd_next, fd_end, fd_blk;
+static u8  fu_valid, fu_phase, fu_tick_pend;
+static u32 fu_tick;
+static u16 fu_rx_w, fu_rx_r, fu_base, fu_next, fu_end, fu_blk;
+
+typedef struct {
+    u32 tick;
+    u16 rx_w;
+    u16 rx_r;
+    u16 rx_base;
+    u16 rx_next;
+    u16 rx_end;
+    u8  phase;
+    u8  kind;
+} pt_wl_t;
+
+static pt_wl_t wl[PT_WL_N];
+static u8 wl_head, wl_count;
+static u32 wl_last;
+
+static void ovf_clear(void)
+{
+    u8 i;
+
+    pt_phase = PT_PH_IDLE;
+    for (i = 0; i < 4; i++) {
+        c_drop_ph[i] = 0;
+        c_ucap_ph[i] = 0;
+    }
+    peak_used = peak_unsent = 0;
+    fd_valid = fd_phase = fd_tick_pend = 0;
+    fd_tick = 0;
+    fd_rx_w = fd_rx_r = fd_base = fd_next = fd_end = fd_blk = 0;
+    fu_valid = fu_phase = fu_tick_pend = 0;
+    fu_tick = 0;
+    fu_rx_w = fu_rx_r = fu_base = fu_next = fu_end = fu_blk = 0;
+    wl_head = wl_count = 0;
+    wl_last = 0;
+}
+
+static void wl_push(u32 tick, u8 phase, u8 kind)
+{
+    pt_wl_t *e;
+
+    e = &wl[wl_head];
+    e->tick = tick;
+    e->rx_w = rx_w;
+    e->rx_r = rx_r;
+    e->rx_base = flow.rx_base;
+    e->rx_next = flow.rx_next;
+    e->rx_end = flow.rx_end;
+    e->phase = phase;
+    e->kind = kind;
+    wl_head = (u8)((wl_head + 1) % PT_WL_N);
+    if (wl_count < PT_WL_N)
+        wl_count++;
+}
+
 AT_ISR
 static void dma_cs_finish(u8 cs_high);
 
@@ -238,8 +310,24 @@ static void spi_uart_drain_slices(u8 stop_on_cs)
     if (used > c_uart_slices)
         c_uart_slices = used;
     if (used == PT_UART_SLICE_MAX && (UART1CON & BIT(9))) {
+        u8 ph = pt_phase;
+        if (ph > PT_PH_CRC)
+            ph = PT_PH_IDLE;
         if (c_uart_cap != 0xFFFF)
             c_uart_cap++;
+        if (c_ucap_ph[ph] != 0xFFFF)
+            c_ucap_ph[ph]++;
+        if (!fu_valid) {
+            fu_valid = 1;
+            fu_phase = ph;
+            fu_tick_pend = 1;
+            fu_rx_w = rx_w;
+            fu_rx_r = rx_r;
+            fu_base = flow.rx_base;
+            fu_next = flow.rx_next;
+            fu_end = flow.rx_end;
+            fu_blk = c_blk_ok;
+        }
     }
 }
 
@@ -249,13 +337,16 @@ AT_SPI
 static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
 {
     u16 i;
+    u8 prev = pt_phase;
 
+    pt_phase = PT_PH_COPY;
     for (i = 0; i < n; i++) {
         dst[i] = rx_mem[(pos + i) & PT_RX_MASK];
         if ((i & 15) == 15)
             spi_uart_drain_slices(1);
     }
     spi_uart_drain_slices(1);
+    pt_phase = prev;
 }
 
 AT_SPI
@@ -381,8 +472,24 @@ void pt_uart_rx(const u8 *buf, u16 len)
     uart_rx_bytes += len;
     for (i = 0; i < len; i++) {
         if ((u16)(rx_w - rx_r) >= PT_RX_CAP) {
+            u8 ph = pt_phase;
+            if (ph > PT_PH_CRC)
+                ph = PT_PH_IDLE;
             if (c_rx_drop != 0xFFFF)
                 c_rx_drop++;
+            if (c_drop_ph[ph] != 0xFFFF)
+                c_drop_ph[ph]++;
+            if (!fd_valid) {
+                fd_valid = 1;
+                fd_phase = ph;
+                fd_tick_pend = 1;
+                fd_rx_w = rx_w;
+                fd_rx_r = rx_r;
+                fd_base = flow.rx_base;
+                fd_next = flow.rx_next;
+                fd_end = flow.rx_end;
+                fd_blk = c_blk_ok;
+            }
             flags = (u8)(flags | SPI_FL_RX_OVF);
             continue;
         }
@@ -649,6 +756,7 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
     SPI1CON |= BIT(7);
     /* DMA 期间不是逐字节控制帧。INT 保持低，避免主机用控制帧去读 MISO。 */
     PHY_INT_LOW();
+    pt_phase = PT_PH_DMA;
     GLOBAL_INT_RESTORE();
 }
 
@@ -658,6 +766,7 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
 AT_SPI
 static void dma_hw_byte(void)
 {
+    pt_phase = PT_PH_IDLE;
     dma_on = 0;
     SPI1CON &= ~BIT(7);
     SPI1DMACNT = 0;
@@ -1208,6 +1317,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     arm_len = blen;
     /* 整段 CRC 不加排干时，921600 会在 FIQ 里灌满 16 字节 FIFO。64 字节切一刀。 */
     arm_crc = 0xFFFF;
+    pt_phase = PT_PH_CRC;
     {
         u16 off = 0;
         while (off < blen) {
@@ -1219,6 +1329,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
             off = (u16)(off + chunk);
         }
     }
+    pt_phase = PT_PH_IDLE;
     dn_diag_push_arm(rx_ack, pos, blen, arm_crc);
     b[0] = SPI_BLK_PHASE_ARM;
     b[1] = SPI_BLK_ST_OK;
@@ -1385,6 +1496,7 @@ static void on_ctrl(const spi_frame_t *in)
         c_ok = c_size = c_crc = c_fmt = 0;
         c_rx_drop = c_uart = c_uart_cap = c_blk_ok = c_blk_fail = 0;
         c_uart_slices = 0;
+        ovf_clear();
         c_rewind = c_hs_fail = c_spi_reset = c_blk_abort = 0;
         reply(SPI_CMD_CTRL, in->seq, b, 2);
         return;
@@ -1407,6 +1519,68 @@ static void on_ctrl(const spi_frame_t *in)
         b[0] = SPI_CTRL_DN_DIAG;
         b[1] = 0;
         reply(SPI_CMD_CTRL, in->seq, b, (u16)(2 + n));
+        return;
+    }
+    if (sub == SPI_CTRL_OVF) {
+        u8 slot = 0xFF;
+        u8 idx;
+        const pt_wl_t *e;
+        if (in->len >= 2)
+            slot = in->data[1];
+        b[0] = SPI_CTRL_OVF;
+        b[1] = slot;
+        if (slot == 0xFF) {
+            spi_put_be16(b + 2, c_drop_ph[0]);
+            spi_put_be16(b + 4, c_drop_ph[1]);
+            spi_put_be16(b + 6, c_drop_ph[2]);
+            spi_put_be16(b + 8, c_drop_ph[3]);
+            spi_put_be16(b + 10, peak_used);
+            spi_put_be16(b + 12, peak_unsent);
+            spi_put_be32(b + 14, fd_tick);
+            b[18] = fd_phase;
+            b[19] = fd_valid;
+            spi_put_be16(b + 20, fd_rx_w);
+            spi_put_be16(b + 22, fd_rx_r);
+            spi_put_be16(b + 24, fd_base);
+            spi_put_be16(b + 26, fd_next);
+            spi_put_be16(b + 28, fd_end);
+            spi_put_be16(b + 30, fd_blk);
+            reply(SPI_CMD_CTRL, in->seq, b, 32);
+            return;
+        }
+        if (slot == 0xFE) {
+            spi_put_be16(b + 2, c_ucap_ph[0]);
+            spi_put_be16(b + 4, c_ucap_ph[1]);
+            spi_put_be16(b + 6, c_ucap_ph[2]);
+            spi_put_be16(b + 8, c_ucap_ph[3]);
+            spi_put_be32(b + 10, fu_tick);
+            b[14] = fu_phase;
+            b[15] = fu_valid;
+            spi_put_be16(b + 16, fu_rx_w);
+            spi_put_be16(b + 18, fu_rx_r);
+            spi_put_be16(b + 20, fu_base);
+            spi_put_be16(b + 22, fu_next);
+            spi_put_be16(b + 24, fu_end);
+            spi_put_be16(b + 26, fu_blk);
+            spi_put_be16(b + 28, wl_count);
+            reply(SPI_CMD_CTRL, in->seq, b, 30);
+            return;
+        }
+        if (slot >= wl_count) {
+            err_code(in->seq, SPI_ERR_PARAM);
+            return;
+        }
+        idx = (u8)((wl_head + PT_WL_N - 1 - slot) % PT_WL_N);
+        e = &wl[idx];
+        spi_put_be32(b + 2, e->tick);
+        spi_put_be16(b + 6, e->rx_w);
+        spi_put_be16(b + 8, e->rx_r);
+        spi_put_be16(b + 10, e->rx_base);
+        spi_put_be16(b + 12, e->rx_next);
+        spi_put_be16(b + 14, e->rx_end);
+        b[16] = e->phase;
+        b[17] = e->kind;
+        reply(SPI_CMD_CTRL, in->seq, b, 18);
         return;
     }
     err_code(in->seq, SPI_ERR_PARAM);
@@ -1729,6 +1903,29 @@ void pt_poll(void)
 
     /* 主循环不在 FIQ 里。CS 为低时 SPI 中断自己在收，这里继续把 UART 排空。 */
     spi_uart_drain_slices(0);
+    if (fd_tick_pend) {
+        fd_tick = co_tick_get();
+        fd_tick_pend = 0;
+        wl_push(fd_tick, fd_phase, 1);
+    }
+    if (fu_tick_pend) {
+        fu_tick = co_tick_get();
+        fu_tick_pend = 0;
+        wl_push(fu_tick, fu_phase, 2);
+    }
+    {
+        u16 used = (u16)(rx_w - rx_r);
+        u16 uns = spi_flow_rx_unsent(&flow);
+        if (used > peak_used)
+            peak_used = used;
+        if (uns > peak_unsent)
+            peak_unsent = uns;
+    }
+    now = co_tick_get();
+    if (modem_state == 3 && (wl_last == 0 || (u32)(now - wl_last) >= 20)) {
+        wl_push(now, pt_phase, 0);
+        wl_last = now;
+    }
     if (dma_t0_pend) {
         dma_t0 = co_tick_get();
         dma_t0_pend = 0;
