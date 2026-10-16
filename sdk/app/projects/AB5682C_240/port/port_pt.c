@@ -282,6 +282,10 @@ static void spi_uart_drain_one(void)
         c_uart = n;
 }
 
+/* 16 字 FIFO。第一片读的过程里最多再进来一片。两片后 bit9 仍在，
+   就是标志没跟着 FIFO 落，继续读会把 DATA 重复推进环。清一次 CPND。 */
+#define PT_UART_DRAIN_MAX  2
+
 /* stop_on_cs：抄环/CRC 在 SPI FIQ 里。CS 已经再次拉低就不要再排，把 CPU 还给从机。 */
 AT_ISR
 static void spi_uart_drain_slices(u8 stop_on_cs)
@@ -291,7 +295,7 @@ static void spi_uart_drain_slices(u8 stop_on_cs)
     u8 n;
 
     used = 0;
-    for (slice = 0; slice < PT_UART_SLICE_MAX; slice++) {
+    for (slice = 0; slice < PT_UART_DRAIN_MAX; slice++) {
         if (slice != 0 && stop_on_cs) {
             if (dma_on)
                 dma_cs_finish(SPI_CS_IS_HIGH() ? 1 : 0);
@@ -309,8 +313,9 @@ static void spi_uart_drain_slices(u8 stop_on_cs)
     }
     if (used > c_uart_slices)
         c_uart_slices = used;
-    if (used == PT_UART_SLICE_MAX && (UART1CON & BIT(9))) {
+    if (used == PT_UART_DRAIN_MAX && (UART1CON & BIT(9))) {
         u8 ph = pt_phase;
+        UART1CPND |= BIT(9);
         if (ph > PT_PH_CRC)
             ph = PT_PH_IDLE;
         if (c_uart_cap != 0xFFFF)
@@ -343,31 +348,82 @@ static u16 dn_unread(u32 pos, u16 snap_w, u16 snap_r)
     return (u16)(snap_w - start);
 }
 
-/* 与 XFER 相同的字节抄法，不关着中断抄一整段。
-   每 16 个已落环的字节排一次。一次里按片排到 bit9 落下或用完 4 片。
+/* 一片 16 字节，和 UART FIFO 一样长。片间排干，排干时相位是空闲。
    下标碰到快照写指针就停。抄的过程里新进来的字节留给下一块。 */
 AT_SPI
-static u16 dn_copy_from_ring(u8 *dst, u32 pos, u16 n, u16 snap_w, u16 snap_r)
+static u16 dn_copy_slice(u8 *dst, u32 pos, u16 n, u16 snap_w, u16 snap_r)
 {
     u16 i;
     u16 lim;
-    u8 prev = pt_phase;
 
     lim = dn_unread(pos, snap_w, snap_r);
     if (n > lim)
         n = lim;
+    if (n > PT_UART_SLICE)
+        n = PT_UART_SLICE;
     pt_phase = PT_PH_COPY;
     for (i = 0; i < n; i++) {
         u16 at = (u16)((u16)pos + i);
         if ((u16)(at - snap_r) >= (u16)(snap_w - snap_r))
             break;
         dst[i] = rx_mem[(pos + i) & PT_RX_MASK];
-        if ((i & 15) == 15)
-            spi_uart_drain_slices(1);
     }
+    pt_phase = PT_PH_IDLE;
     spi_uart_drain_slices(1);
-    pt_phase = prev;
     return i;
+}
+
+/* 边抄边算 CRC。每片 16 字节：抄、CRC、排干。没有第二趟整段 CRC。 */
+AT_SPI
+static u16 dn_copy_crc(u8 *dst, u32 pos, u16 n, u16 snap_w, u16 snap_r, u16 *crc)
+{
+    u16 done = 0;
+    u16 c = *crc;
+    u16 lim = dn_unread(pos, snap_w, snap_r);
+
+    if (n > lim)
+        n = lim;
+    pt_phase = PT_PH_IDLE;
+    spi_uart_drain_slices(1);
+    while (done < n) {
+        u16 chunk = (u16)(n - done);
+        u16 got;
+        if (chunk > PT_UART_SLICE)
+            chunk = PT_UART_SLICE;
+        got = dn_copy_slice(dst + done, pos + done, chunk, snap_w, snap_r);
+        if (!got)
+            break;
+        pt_phase = PT_PH_CRC;
+        c = spi_crc16_sram(c, dst + done, got);
+        pt_phase = PT_PH_IDLE;
+        spi_uart_drain_slices(1);
+        done = (u16)(done + got);
+        if (got < chunk)
+            break;
+    }
+    *crc = c;
+    pt_phase = PT_PH_IDLE;
+    return done;
+}
+
+AT_SPI
+static u16 dn_crc_slices(const u8 *p, u16 n)
+{
+    u16 crc = 0xFFFF;
+    u16 off = 0;
+
+    while (off < n) {
+        u16 chunk = (u16)(n - off);
+        if (chunk > PT_UART_SLICE)
+            chunk = PT_UART_SLICE;
+        pt_phase = PT_PH_CRC;
+        crc = spi_crc16_sram(crc, p + off, chunk);
+        pt_phase = PT_PH_IDLE;
+        spi_uart_drain_slices(1);
+        off = (u16)(off + chunk);
+    }
+    pt_phase = PT_PH_IDLE;
+    return crc;
 }
 
 AT_SPI
@@ -1250,7 +1306,19 @@ void pt_fast_blk_dn(const spi_frame_t *in)
 #if PT_BLK_DN_PAD
         dn_pad_mem[0] = 0xA5;
         pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : rx_idx_u32(flow.rx_next);
-        (void)dn_copy_from_ring(dn_pad_mem + 1, pos, arm_len, rx_w, rx_r);
+        {
+            u16 left = arm_len;
+            u32 p = pos;
+            u8 *d = dn_pad_mem + 1;
+            while (left) {
+                u16 n = dn_copy_slice(d, p, left, rx_w, rx_r);
+                if (!n)
+                    break;
+                d += n;
+                p += n;
+                left = (u16)(left - n);
+            }
+        }
         dma_ptr = dn_pad_mem;
         dma_kick(dma_ptr, (u16)(arm_len + 1), 0);
 #else
@@ -1334,10 +1402,13 @@ void pt_fast_blk_dn(const spi_frame_t *in)
             blen = (u16)(PT_DN_BOUNCE - 1);
         blen = spi_blk_dn_dma_len(blen);
         got = 0;
+        arm_crc = 0xFFFF;
         if (blen)
-            got = dn_copy_from_ring(dn_bounce, pos, blen, snap_w, snap_r);
+            got = dn_copy_crc(dn_bounce, pos, blen, snap_w, snap_r, &arm_crc);
         if (got < blen)
             blen = spi_blk_dn_dma_len(got);
+        if (blen && blen < got)
+            arm_crc = dn_crc_slices(dn_bounce, blen);
     }
     if (blen == 0) {
         b[0] = SPI_BLK_PHASE_ARM;
@@ -1354,20 +1425,6 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     armed = 1;
     arm_id = id;
     arm_len = blen;
-    /* 整段 CRC 不加排干时，921600 会在 FIQ 里灌满 16 字节 FIFO。64 字节切一刀。 */
-    arm_crc = 0xFFFF;
-    pt_phase = PT_PH_CRC;
-    {
-        u16 off = 0;
-        while (off < blen) {
-            u16 chunk = (u16)(blen - off);
-            if (chunk > 64)
-                chunk = 64;
-            arm_crc = spi_crc16_sram(arm_crc, dn_bounce + off, chunk);
-            spi_uart_drain_slices(1);
-            off = (u16)(off + chunk);
-        }
-    }
     pt_phase = PT_PH_IDLE;
     dn_diag_push_arm(rx_ack, pos, blen, arm_crc);
     b[0] = SPI_BLK_PHASE_ARM;
