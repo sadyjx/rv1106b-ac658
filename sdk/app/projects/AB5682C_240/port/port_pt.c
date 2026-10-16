@@ -1997,8 +1997,11 @@ void pt_poll(void)
 {
     u32 now;
 
-    /* 主循环不在 FIQ 里。CS 为低时 SPI 中断自己在收，这里继续把 UART 排空。 */
+    /* 中断模式由向量 14 收。主循环再读 DATA 会和它抢 4 字节缓冲。
+       轮询回退（PT_UART1_RX_POLL=1）才在这里排空。SPI FIQ 里中断进不来，抄环仍排。 */
+#if PT_UART1_RX_POLL
     spi_uart_drain_slices(0);
+#endif
     if (fd_tick_pend) {
         fd_tick = co_tick_get();
         fd_tick_pend = 0;

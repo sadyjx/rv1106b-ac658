@@ -24,8 +24,14 @@ static uint32_t hsuart_dma_tx_buf[HSUART_DMA_BUF_LEN];
 
 //UART中断处理
 #if (UART0_MODULE_EN | UART1_MODULE_EN | HSUART_MODULE_EN)
+#if PT_UART1_RX_POLL
 AT(.com_text.uart)
 void uart_isr(void)
+#else
+/* pr=1 必须是 FIQ，并且放在公共区。主循环关的是 PICCON bit0，挡不住这条。 */
+AT(.com_text.isr) FIQ
+void uart_isr(void)
+#endif
 {
     uint32_t uart_read_data;
     uint8_t uart_buf;
@@ -43,6 +49,7 @@ void uart_isr(void)
 #endif //UART0_MODULE_EN
 
 #if UART1_MODULE_EN             //uart1_rx
+#if PT_UART1_RX_POLL
     if(UART1CON & BIT(9)){
         UART1CPND |= BIT(9);
 
@@ -52,7 +59,25 @@ void uart_isr(void)
             uart_isr_rece_callback[UART1 - 1]((uint8_t *)&uart_buf, sizeof(uart_buf));
         }
     }
-#endif //HSUART_MODULE_EN
+#else
+    /* 4 字节缓冲。bit9 还在就继续读，读完再清 RXPND。每字节清一次会把剩下的字节留到下一字节。 */
+    if ((UART1CON & BIT(9)) || (UART1CON & BIT(15))) {
+        uint8_t tmp[4];
+        uint8_t n = 0;
+
+        if (UART1CON & BIT(15))
+            UART1CPND |= BIT(15);
+        while ((UART1CON & BIT(9)) && n < 4) {
+            tmp[n++] = (uint8_t)UART1DATA;
+        }
+        /* 读满 4 字节后 bit9 仍在：清一次，避免空标志把 FIQ 卡死。剩下的字节等下一字节再读。 */
+        if (!(UART1CON & BIT(9)) || n == 4)
+            UART1CPND |= BIT(9);
+        if (n && uart_isr_rece_callback[UART1 - 1])
+            uart_isr_rece_callback[UART1 - 1](tmp, n);
+    }
+#endif
+#endif //UART1_MODULE_EN
 
 #if HSUART_MODULE_EN
     if(HSUT0CON & BIT(12)) {   //hsuart rx
@@ -254,11 +279,15 @@ bool bsp_uart_init(const uart_cfg_t *cfg, uint32_t baudrate, uart_isr_rece_callb
         PICPR &= ~BIT(IRQ_HSUART_VECTOR);                       //配置中断优先级
         PICEN |= BIT(IRQ_HSUART_VECTOR);
     } else {
+#if PT_UART1_RX_POLL
 #if (UART0_MODULE_EN | UART1_MODULE_EN)
         register_isr(IRQ_UART_VECTOR, uart_isr);                // 注册串口中断
 #endif
         PICPR &= ~BIT(IRQ_UART_VECTOR);                         //配置中断优先级
         PICEN |= BIT(IRQ_UART_VECTOR);
+#else
+        sys_irq_init(IRQ_UART_VECTOR, 1, uart_isr);
+#endif
     }
 
     return true;
