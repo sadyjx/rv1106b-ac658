@@ -331,22 +331,43 @@ static void spi_uart_drain_slices(u8 stop_on_cs)
     }
 }
 
-/* 与 XFER 相同的字节抄法，不关着中断抄一整段。
-   每 16 个已落环的字节排一次。一次里按片排到 bit9 落下或用完 4 片。 */
+/* pos / snap_w / snap_r 都是自由递增的 u16。start 不在 [snap_r, snap_w] 时返回 0。 */
 AT_SPI
-static void dn_copy_from_ring(u8 *dst, u32 pos, u16 n)
+static u16 dn_unread(u32 pos, u16 snap_w, u16 snap_r)
+{
+    u16 start = (u16)pos;
+    u16 span = (u16)(snap_w - snap_r);
+
+    if ((u16)(start - snap_r) > span)
+        return 0;
+    return (u16)(snap_w - start);
+}
+
+/* 与 XFER 相同的字节抄法，不关着中断抄一整段。
+   每 16 个已落环的字节排一次。一次里按片排到 bit9 落下或用完 4 片。
+   下标碰到快照写指针就停。抄的过程里新进来的字节留给下一块。 */
+AT_SPI
+static u16 dn_copy_from_ring(u8 *dst, u32 pos, u16 n, u16 snap_w, u16 snap_r)
 {
     u16 i;
+    u16 lim;
     u8 prev = pt_phase;
 
+    lim = dn_unread(pos, snap_w, snap_r);
+    if (n > lim)
+        n = lim;
     pt_phase = PT_PH_COPY;
     for (i = 0; i < n; i++) {
+        u16 at = (u16)((u16)pos + i);
+        if ((u16)(at - snap_r) >= (u16)(snap_w - snap_r))
+            break;
         dst[i] = rx_mem[(pos + i) & PT_RX_MASK];
         if ((i & 15) == 15)
             spi_uart_drain_slices(1);
     }
     spi_uart_drain_slices(1);
     pt_phase = prev;
+    return i;
 }
 
 AT_SPI
@@ -1229,7 +1250,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
 #if PT_BLK_DN_PAD
         dn_pad_mem[0] = 0xA5;
         pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : rx_idx_u32(flow.rx_next);
-        dn_copy_from_ring(dn_pad_mem + 1, pos, arm_len);
+        (void)dn_copy_from_ring(dn_pad_mem + 1, pos, arm_len, rx_w, rx_r);
         dma_ptr = dn_pad_mem;
         dma_kick(dma_ptr, (u16)(arm_len + 1), 0);
 #else
@@ -1281,24 +1302,43 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         spi_flow_rx_restart(&flow, rx_ack);
         rx_dn_phys = RX_DN_IDX_INVALID;
     }
-    sync_rx_end();
-    blen = spi_flow_rx_unsent(&flow);
-    if (blen > max_len)
-        blen = max_len;
     {
-        u32 logical = rx_idx_u32(flow.rx_next);
-        /* XFER used to advance rx_next without rx_dn_phys, so a later short
-           tail block replayed or skipped ring bytes and the MIPRD len window
-           ran into OK/URC. Trust the logical cursor when they disagree. */
-        if (rx_dn_phys != RX_DN_IDX_INVALID &&
-            (u32)(rx_dn_phys & PT_RX_MASK) != (logical & PT_RX_MASK))
+        u32 logical;
+        u16 snap_w, snap_r, avail, got;
+
+        /* 写指针和 rx_end 用同一次快照。分开读时未发计数可以大于写指针前的字节。 */
+        GLOBAL_INT_DISABLE();
+        snap_w = rx_w;
+        snap_r = rx_r;
+        flow.rx_end = (u16)(flow.rx_base + (u16)(snap_w - snap_r));
+        GLOBAL_INT_RESTORE();
+        logical = (u32)snap_r + (u32)(u16)(flow.rx_next - flow.rx_base);
+        /* 低 14 位相同不算同一下标：差 16384 的倍数会从上一圈起抄。 */
+        if (rx_dn_phys != RX_DN_IDX_INVALID && rx_dn_phys != (u16)logical)
             rx_dn_phys = RX_DN_IDX_INVALID;
         pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : logical;
+        blen = spi_flow_rx_unsent(&flow);
+        if (blen > max_len)
+            blen = max_len;
+        avail = dn_unread(pos, snap_w, snap_r);
+        if (avail == 0 && (u16)pos != (u16)logical) {
+            rx_dn_phys = RX_DN_IDX_INVALID;
+            pos = logical;
+            avail = dn_unread(pos, snap_w, snap_r);
+        }
+        /* 460800 约 50ms 只进 2304 字节。未发计数若大于写指针前的字节，
+           请求 4096 会把上一圈抄进本块。对齐只缩短，放在钳位之后。 */
+        if (blen > avail)
+            blen = avail;
+        if (blen > (PT_DN_BOUNCE - 1))
+            blen = (u16)(PT_DN_BOUNCE - 1);
+        blen = spi_blk_dn_dma_len(blen);
+        got = 0;
+        if (blen)
+            got = dn_copy_from_ring(dn_bounce, pos, blen, snap_w, snap_r);
+        if (got < blen)
+            blen = spi_blk_dn_dma_len(got);
     }
-    if (blen > (PT_DN_BOUNCE - 1))
-        blen = (u16)(PT_DN_BOUNCE - 1);
-    /* 不会是非 0 且余数 31。31 在这里变成 16，剩下的 15 留在环里。 */
-    blen = spi_blk_dn_dma_len(blen);
     if (blen == 0) {
         b[0] = SPI_BLK_PHASE_ARM;
         b[1] = SPI_BLK_ST_EMPTY;
@@ -1311,7 +1351,6 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         armed = 0;
         return;
     }
-    dn_copy_from_ring(dn_bounce, pos, blen);
     armed = 1;
     arm_id = id;
     arm_len = blen;
@@ -1337,7 +1376,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     spi_put_be16(b + 3, flow.rx_next);
     spi_put_be16(b + 5, blen);
     spi_put_be16(b + 7, arm_crc);
-    spi_put_be16(b + 9, (u16)(spi_flow_rx_unsent(&flow) - blen));
+    spi_put_be16(b + 9, dn_unread((u32)(u16)pos + blen, rx_w, rx_r));
     dn_reply((u8)(SPI_CMD_BLK_DN | SPI_CMD_RSP), in->seq, b, 11);
     (void)rewind;
 }
