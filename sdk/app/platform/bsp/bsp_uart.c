@@ -79,6 +79,12 @@ void uart_isr(void)
             tmp[n++] = (uint8_t)UART1DATA;
             con = UART1CON;
             bcnt2 = (uint8_t)((con >> 11) & 7);
+            /* bcnt 已到 0 但 bit9 仍在：标志没跟着 FIFO 落。再读 DATA 会把
+               刚才那一字节再推进环。只清一次 CPND，不再读。 */
+            if (bcnt2 == 0 && (con & BIT(9))) {
+                UART1CPND |= BIT(9);
+                break;
+            }
             if (bcnt2 == bcnt && bcnt == 0 && (con & BIT(9)))
                 break;
         }

@@ -60,6 +60,11 @@ u8 uart1_poll_rx_cap(u8 cap)
         n++;
         con = UART1CON;
         bcnt2 = (u8)((con >> 11) & 7);
+        /* bcnt 已到 0 但 bit9 仍在就停，并再清一次。否则下一圈把保持寄存器再读一遍。 */
+        if (bcnt2 == 0 && (con & BIT(9))) {
+            UART1CPND |= BIT(9);
+            break;
+        }
         if (bcnt2 == bcnt && bcnt == 0 && (con & BIT(9)))
             break;
     }
