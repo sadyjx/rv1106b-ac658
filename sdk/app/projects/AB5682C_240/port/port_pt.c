@@ -1960,7 +1960,12 @@ static void baud_job(void)
         }
         if ((u32)(co_tick_get() - hs_at) < 1500)
             return;
-        hs_give_up();
+        /* 本地 UART 已经切到 baud_target。确认 AT 的 OK 可能被主机 BLK_DN 抽走。
+           这时再 hs_give_up 会从 115200 重握手，超时后退到 UART1_IPR_ALT，
+           并把 AT+IPR 写进正在进行的透传。停在当前速率，回到就绪。 */
+        baud_pending = 0;
+        c_hs_fail++;
+        modem_state = 3;
     }
 }
 
