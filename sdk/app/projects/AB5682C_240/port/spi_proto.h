@@ -46,7 +46,8 @@
 #define SPI_XFER_TX_MAX     50
 #define SPI_XFER_RX_HDR     7
 #define SPI_XFER_RX_MAX     47
-#define SPI_BLK_MAX         2047
+/* 与 dn_bounce 对齐：一次 BLK_DN 可到 bounce-1，主机不设环境变量时仍请求 2047。 */
+#define SPI_BLK_MAX         4223
 
 #define SPI_FL_MODEM_READY  0x01
 #define SPI_FL_RX_OVF       0x02
