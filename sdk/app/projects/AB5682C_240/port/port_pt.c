@@ -1336,7 +1336,7 @@ static void on_ctrl(const spi_frame_t *in)
         baud_pending = 1;
         modem_state = 2;
         flags = (u8)(flags & (u8)~SPI_FL_MODEM_READY);
-        spi_put_be32(b + 2, baud ? baud : 921600);
+        spi_put_be32(b + 2, baud ? baud : UART1_IPR_TARGET);
         reply(SPI_CMD_CTRL, in->seq, b, 6);
         return;
     }
@@ -1494,6 +1494,43 @@ static void hs_give_up(void)
     hs_at = co_tick_get();
 }
 
+/* AT+IPR=<rate>：AT_Commands_Reference_Guide_4G_Series_V2.0.7.pdf §3.20 p.37。
+   <rate> 含 460800 与 921600。结果码发出后新速率才生效，所以先等 OK 再改本地 UART。
+   p.38 只写 ML307X/Y 的 AT+IPR=0 重启后生效。非 0 掉电是否保存，该节没写。
+   上电路径因此三条都探：115200（上电/自动波特），460800（本次目标，或上次已切过去），
+   921600（旧固件留在模组上的速率）。460800 确认失败就发 AT+IPR=921600 退回去。
+   主机也可以在链路起来后用 CTRL SET_BAUD(921600) 切回。 */
+#define PT_BAUD_SAFE    115200u
+
+static void hs_ready(void)
+{
+    rx_r = rx_w = 0;
+    flow.rx_base = flow.rx_next = flow.rx_end = 0;
+    flow.hist = 0;
+    rx_dn_phys = RX_DN_IDX_INVALID;
+    modem_state = 3;
+    flags = (u8)(flags | SPI_FL_MODEM_READY);
+}
+
+static void hs_at_baud(u32 baud, u8 step)
+{
+    uart_baud = baud;
+    uart1_set_baud(baud);
+    modem_state = 2;
+    hs_step = step;
+    hs_send("AT\r");
+}
+
+static void hs_ipr(u32 baud, u8 step)
+{
+    char cmd[28];
+
+    snprintf(cmd, sizeof cmd, "AT+IPR=%u\r", (unsigned)baud);
+    modem_state = 2;
+    hs_step = step;
+    hs_send(cmd);
+}
+
 static void handshake(void)
 {
     u32 now = co_tick_get();
@@ -1513,36 +1550,47 @@ static void handshake(void)
     }
     if (pull_ok()) {
         if (modem_state == 1 && hs_step == 0) {
-            modem_state = 2;
-            hs_step = 1;
-            hs_send("AT+IPR=921600\r");
+            hs_ipr(UART1_IPR_TARGET, 1);
             return;
         }
-        if (modem_state == 2 && hs_step == 1) {
-            uart_baud = 921600;
-            uart1_set_baud(921600);
-            hs_step = 2;
-            hs_send("AT\r");
+        /* 1/5：AT+IPR=460800 的 OK 还在旧速率上。随后才切本地。 */
+        if (hs_step == 1 || hs_step == 5) {
+            hs_at_baud(UART1_IPR_TARGET, 2);
             return;
         }
-        if (hs_step == 2 || hs_step == 3) {
-            rx_r = rx_w = 0;
-            flow.rx_base = flow.rx_next = flow.rx_end = 0;
-            flow.hist = 0;
-            rx_dn_phys = RX_DN_IDX_INVALID;
-            modem_state = 3;
-            flags = (u8)(flags | SPI_FL_MODEM_READY);
-            return;
-        }
+        /* 2：460800 上确认 AT。3：115200 无应答，模组已经在 460800。 */
+        if (hs_step == 2 || hs_step == 3)
+            hs_ready();
+        /* 4：探到旧的 921600。再试一次升到 460800，失败就留在 921600。 */
+        else if (hs_step == 4)
+            hs_ipr(UART1_IPR_TARGET, 5);
+        /* 6：AT+IPR=921600 的 OK。7/8：恢复速率上的确认 AT。 */
+        else if (hs_step == 6)
+            hs_at_baud(921600, 7);
+        else if (hs_step == 7 || hs_step == 8)
+            hs_ready();
+        return;
     }
     if ((u32)(now - hs_at) < 1500)
         return;
     if (modem_state == 1 && hs_step == 0) {
-        uart_baud = 921600;
-        uart1_set_baud(921600);
-        modem_state = 2;
-        hs_step = 3;
-        hs_send("AT\r");
+        hs_at_baud(UART1_IPR_TARGET, 3);
+        return;
+    }
+    if (hs_step == 3) {
+        hs_at_baud(921600, 4);
+        return;
+    }
+    if (hs_step == 5) {
+        hs_at_baud(921600, 7);
+        return;
+    }
+    if (hs_step == 1 || hs_step == 2) {
+        hs_ipr(921600, 6);
+        return;
+    }
+    if (hs_step == 4 || hs_step == 6) {
+        hs_at_baud(PT_BAUD_SAFE, 8);
         return;
     }
     hs_give_up();
@@ -1560,7 +1608,7 @@ static void baud_job(void)
             return;
         }
         if (baud_target == 0)
-            baud_target = 921600;
+            baud_target = UART1_IPR_TARGET;
         uart_baud = baud_target;
         uart1_set_baud(uart_baud);
         hs_step = 11;
@@ -1667,7 +1715,7 @@ static void watch_cs(void)
 static void baud_start(void)
 {
     char cmd[28];
-    u32 baud = baud_target ? baud_target : 921600;
+    u32 baud = baud_target ? baud_target : UART1_IPR_TARGET;
     snprintf(cmd, sizeof cmd, "AT+IPR=%u\r", (unsigned)baud);
     modem_state = 2;
     flags = (u8)(flags & (u8)~SPI_FL_MODEM_READY);
