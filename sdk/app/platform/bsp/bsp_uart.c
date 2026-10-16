@@ -22,15 +22,18 @@ static uint32_t hsuart_dma_tx_buf[HSUART_DMA_BUF_LEN];
 #endif
 
 
-/* 向量 14 用 register_isr，不升成 FIQ。
+/* 向量 14 用 sys_irq_init(pr=0)，不升成 FIQ。
    SPI 与 BT 已经是 FIQ（SPI_SLAVE_IRQ_PR=1）。同级 FIQ 插不进来，
    0cce94b6 上 AT 的 OK 一直进不了环。 */
+extern void pt_uart_isr_hit(void);
 #if (UART0_MODULE_EN | UART1_MODULE_EN | HSUART_MODULE_EN)
 AT(.com_text.isr)
 void uart_isr(void)
 {
     uint32_t uart_read_data;
     uint8_t uart_buf;
+
+    pt_uart_isr_hit();
 
 #if UART0_MODULE_EN             //uart0_rx
     if(UART0CON & BIT(9)) {
@@ -276,7 +279,8 @@ bool bsp_uart_init(const uart_cfg_t *cfg, uint32_t baudrate, uart_isr_rece_callb
         PICEN |= BIT(IRQ_HSUART_VECTOR);
     } else {
 #if (UART0_MODULE_EN | UART1_MODULE_EN)
-        register_isr(IRQ_UART_VECTOR, uart_isr);
+        /* pr=0：普通 IRQ。pr=1 会和 SPI/BT 的 FIQ 同级，这条中断不跑。 */
+        sys_irq_init(IRQ_UART_VECTOR, 0, uart_isr);
 #endif
         PICPR &= ~BIT(IRQ_UART_VECTOR);
         PICEN |= BIT(IRQ_UART_VECTOR);

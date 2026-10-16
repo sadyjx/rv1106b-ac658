@@ -28,6 +28,7 @@ void pt_fast_blk_dn(const spi_frame_t *in);
 void pt_fast_note_decode(int dec);
 
 void pt_uart_rx(const u8 *buf, u16 len);
+void pt_uart_isr_hit(void);
 u32  pt_uart_rx_bytes(void);
 u8   pt_dma_active(void);
 /* cs_high 是当前电平。edge=1 表示 CS 上升沿，本块的 CS 已经低过。

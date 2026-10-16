@@ -83,6 +83,11 @@ static u8 dn_diag_count;
 static u16 dn_last_emit_start;
 static u16 dn_last_emit_len;
 static volatile u32 uart_rx_bytes;
+static volatile u32 uart_isr_n;
+static volatile u32 uart_poll_n;
+static u8  uart_raw[8];
+static u8  uart_raw_n;
+static u8  modem_pwr_once;
 static u16 tx_w;
 static u16 tx_commit;
 static u16 tx_uart;
@@ -543,10 +548,18 @@ static u8 dn_diag_fill(u8 slot, u8 *out)
 }
 
 AT_ISR
+void pt_uart_isr_hit(void)
+{
+    uart_isr_n++;
+}
+
+AT_ISR
 void pt_uart_rx(const u8 *buf, u16 len)
 {
     u16 i;
     uart_rx_bytes += len;
+    for (i = 0; i < len && uart_raw_n < 8; i++)
+        uart_raw[uart_raw_n++] = buf[i];
     for (i = 0; i < len; i++) {
         if ((u16)(rx_w - rx_r) >= PT_RX_CAP) {
             u8 ph = pt_phase;
@@ -1644,6 +1657,24 @@ static void on_ctrl(const spi_frame_t *in)
             reply(SPI_CMD_CTRL, in->seq, b, 32);
             return;
         }
+        /* 0xFD：握手收了多少字节。rx_bytes 含 ISR/轮询/BT 钩子。
+           isr_n 只计 uart_isr 进入次数。poll_n 只计主循环握手排空的字节。
+           接着是 UART1CON、PICCON、PICEN、PICPR，和最早 8 个原始字节。 */
+        if (slot == 0xFD) {
+            b[0] = SPI_CTRL_OVF;
+            b[1] = 0xFD;
+            spi_put_be32(b + 2, uart_rx_bytes);
+            spi_put_be32(b + 6, uart_isr_n);
+            spi_put_be32(b + 10, uart_poll_n);
+            spi_put_be32(b + 14, UART1CON);
+            spi_put_be32(b + 18, PICCON);
+            spi_put_be32(b + 22, PICEN);
+            spi_put_be32(b + 26, PICPR);
+            memcpy(b + 30, uart_raw, 8);
+            b[38] = uart_raw_n;
+            reply(SPI_CMD_CTRL, in->seq, b, 39);
+            return;
+        }
         if (slot == 0xFE) {
             spi_put_be16(b + 2, c_ucap_ph[0]);
             spi_put_be16(b + 4, c_ucap_ph[1]);
@@ -1755,6 +1786,25 @@ static void hs_begin(void)
 }
 
 /* 这一轮没拿到 OK。保持未就绪，过 PT_HS_RETRY_MS 再由 handshake 重试。 */
+/* RESET_N / PWRKEY 没接到 658（CTRL sub1 回 NOT_SUPPORTED）。
+   4G 电源是 PA6 4G_PWREN，SY8113 EN。连续失败后再拉低 0.8s。 */
+static void modem_power_cycle(void)
+{
+    u32 t0;
+
+    GPIOACLR = BIT(6);
+    t0 = co_tick_get();
+    while ((u32)(co_tick_get() - t0) < 800) {
+        WDT_CLR();
+    }
+    GPIOASET = BIT(6);
+    GPIOADIR &= ~BIT(6);
+    t0 = co_tick_get();
+    while ((u32)(co_tick_get() - t0) < 4000) {
+        WDT_CLR();
+    }
+}
+
 static void hs_give_up(void)
 {
     baud_pending = 0;
@@ -1762,6 +1812,11 @@ static void hs_give_up(void)
     flags = (u8)(flags & (u8)~SPI_FL_MODEM_READY);
     modem_state = 4;
     hs_at = co_tick_get();
+    if (!modem_pwr_once && c_hs_fail >= 4) {
+        modem_pwr_once = 1;
+        modem_power_cycle();
+        hs_at = co_tick_get();
+    }
 }
 
 /* AT+IPR=<rate>：AT_Commands_Reference_Guide_4G_Series_V2.0.7.pdf §3.20 p.37。
@@ -1933,6 +1988,10 @@ void pt_init(void)
     memset(&flow, 0, sizeof flow);
     rx_w = rx_r = 0;
     uart_rx_bytes = 0;
+    uart_isr_n = 0;
+    uart_poll_n = 0;
+    uart_raw_n = 0;
+    modem_pwr_once = 0;
     tx_w = tx_commit = tx_uart = 0;
     flags = 0;
     modem_state = 0;
@@ -1997,11 +2056,19 @@ void pt_poll(void)
 {
     u32 now;
 
-    /* 中断模式由向量 14 收。主循环再读 DATA 会和它抢 4 字节缓冲。
-       轮询回退（PT_UART1_RX_POLL=1）才在这里排空。SPI 在 FIQ 里，这条 IRQ 进不来，抄环仍排。 */
+    /* 轮询回退：主循环排空，ISR 仍是先清 CPND 再读 1 字节。
+       中断模式：握手（modem!=3）每圈再读最多 4 字节。4b914d76 只靠 IRQ，
+       354s 内 rx 计数为 0。就绪后只留 IRQ 和 SPI FIQ 里的排空。 */
+    {
+        u32 before = uart_rx_bytes;
 #if PT_UART1_RX_POLL
-    spi_uart_drain_slices(0);
+        spi_uart_drain_slices(0);
+#else
+        if (modem_state != 3)
+            (void)uart1_poll_rx_cap(4);
 #endif
+        uart_poll_n += uart_rx_bytes - before;
+    }
     if (fd_tick_pend) {
         fd_tick = co_tick_get();
         fd_tick_pend = 0;

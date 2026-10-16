@@ -44,8 +44,14 @@ void fs_load_file_info(unsigned char *buf){}
 void huart_init(void)
 {
 }
+/* ROM 的 UART 钩子。返回 false 时库自己不再读 UART1DATA。
+   4b914d76 的 uart_isr 没把字节写入环，这里先把 4 字节缓冲排进环。 */
+extern u8 uart1_poll_rx_cap(u8 cap);
 AT(.bcom_text.stack.uart_isr)
 bool bt_uart_isr(void) {
+#if !PT_UART1_RX_POLL
+    (void)uart1_poll_rx_cap(4);
+#endif
     return false;
 }
 #endif
