@@ -11,7 +11,9 @@ void mic_test_sdadc_process(u8 *ptr, u32 samples, int ch_mode);
     #define speaker_sdadc_callback  sdadc_dummy
 #endif // MIC_TEST_EN
 
-#if BT_ALC_EN
+#if !BT_STACK_EN
+    #define bt_sdadc_callback    sdadc_dummy
+#elif BT_ALC_EN
     #define bt_sdadc_callback    bt_alc_process
 #else
     #define bt_sdadc_callback    bt_sco_process
@@ -37,6 +39,7 @@ void audio_path_init(u8 path_idx)
     sdadc_cfg_t cfg;
     memcpy(&cfg, &rec_cfg_tbl[path_idx], sizeof(sdadc_cfg_t));
 
+#if BT_STACK_EN
     if (path_idx == AUDIO_PATH_BTMIC) {
 
 #if BT_AEC_EN
@@ -57,6 +60,7 @@ void audio_path_init(u8 path_idx)
         }
         cfg.gain = ((u16)BT_ANL_GAIN << 6) | BT_DIG_GAIN;
     }
+#endif
     sdadc_init(&cfg);
 }
 

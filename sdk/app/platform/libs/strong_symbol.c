@@ -40,18 +40,19 @@ u32 fs_get_file_size(void){return 0;}
 void fs_save_file_info(unsigned char *buf){}
 void fs_load_file_info(unsigned char *buf){}
 
+#if !FUNC_BT_EN
+void sco_audio_init(void) {}
+void sco_audio_exit(void) {}
+#endif
+
 #if !BT_FCC_TEST_EN
 void huart_init(void)
 {
 }
-/* ROM 的 UART 钩子。返回 false 时库自己不再读 UART1DATA。
-   4b914d76 的 uart_isr 没把字节写入环，这里先把 4 字节缓冲排进环。 */
-extern u8 uart1_poll_rx_cap(u8 cap);
+/* ROM 钩子。返回 false：库自己不读 UART1DATA。
+   UART1 只由 uart_isr 和 SPI 排空读取，这里不再调用 uart1_poll_rx_cap。 */
 AT(.bcom_text.stack.uart_isr)
 bool bt_uart_isr(void) {
-#if !PT_UART1_RX_POLL
-    (void)uart1_poll_rx_cap(4);
-#endif
     return false;
 }
 #endif

@@ -13,7 +13,7 @@
  *****************************************************************************/
 #define MAX_FUNC_SORT_CNT               20   //最大支持左右快捷切换任务的个数
 
-#define FUNC_BT_EN                      1   //是否打开蓝牙功能
+#define FUNC_BT_EN                      0   //透传板不用经典蓝牙。0: 不进 func_bt / 通话 / 来电界面
 #define FUNC_BT_DUT_EN                  0   //是否打开蓝牙的独立DUT测试模式
 #define FUNC_IDLE_EN                    0   //是否打开IDLE功能
 
@@ -245,10 +245,15 @@
 /*****************************************************************************
  * Module    : 蓝牙功能配置
  *****************************************************************************/
+/* 0: 不调用 bt_init / bt_setup，协议栈不起。co_tick 仍走蓝牙时钟，这里只关协议。
+   UART1 只由 uart_isr 和 SPI 排空读取，ROM 钩子 bt_uart_isr 不再读 DATA。 */
+#define BT_STACK_EN                     0
+#define BT_BACKSTAGE_EN                 0   //不在开机时 bt_setup
+#define BT_BACKSTAGE_MUSIC_EN           0   //不打开蓝牙音频通路
 #define BT_POWER_UP_RECONNECT_TIMES     0   //上电回连次数
 #define BT_TIME_OUT_RECONNECT_TIMES     0   //掉线回连次数
-#define BT_SIMPLE_PAIR_EN               1   //是否打开蓝牙简易配对功能（关闭时需要手机端输入PIN码）
-#define BT_DISCOVER_CTRL_EN             1   //是否使能蓝牙开关扫描控制（默认打开蓝牙）
+#define BT_SIMPLE_PAIR_EN               0   //是否打开蓝牙简易配对功能（关闭时需要手机端输入PIN码）
+#define BT_DISCOVER_CTRL_EN             0   //是否使能蓝牙开关扫描控制（默认打开蓝牙）
 #define BT_DISCOVER_TIMEOUT             100 //按键打开可被发现后，多久后仍无连接自动关闭，0不自动关闭，单位100ms
 #define BT_ANTI_LOST_EN                 0   //是否打开蓝牙防丢报警
 #define BT_BQB_RF_EN                    0   //蓝牙RF BR/EDR BQB测试
@@ -257,10 +262,10 @@
 #define BT_LOCAL_ADDR                   0   //蓝牙是否使用本地地址，0使用配置工具地址
 
 #define BT_2ACL_EN                      0   //是否支持连接两部手机
-#define BT_A2DP_EN                      1   //是否打开蓝牙音乐服务
-#define BT_HFP_EN                       1   //是否打开蓝牙通话服务
+#define BT_A2DP_EN                      0   //是否打开蓝牙音乐服务
+#define BT_HFP_EN                       0   //是否打开蓝牙通话服务
 #define BT_HSP_EN                       0   //是否打开蓝牙HSP通话服务
-#define BT_PBAP_EN                      1   //是否打开蓝牙电话簿服务(安卓手机需要在系统蓝牙处打开共享联系人)
+#define BT_PBAP_EN                      0   //是否打开蓝牙电话簿服务(安卓手机需要在系统蓝牙处打开共享联系人)
 #define BT_MAP_EN                       0   //是否打开蓝牙短信服务(用于获取设备时间，支持IOS/Android)
 
 #define BT_SPP_EN                       0   //是否打开蓝牙串口服务
@@ -268,33 +273,33 @@
 #define BT_HID_TYPE                     0   //选择HID服务类型: 0=自拍器(VOL+, 部分Android不能拍照), 1=自拍器(VOL+和ENTER, 影响IOS键盘使用), 2=游戏手柄, 3 = (支持BT_HID_SIMPLE_KEYBOARD时需要配置成3) 4=模拟触点功能(抖音点赞上下滑等);
 #define BT_HID_MENU_EN                  0   //蓝牙HID是否需要手动连接/断开
 #define BT_HID_DISCON_DEFAULT_EN        0   //蓝牙HID服务默认不连接，需要手动进行连接。
-#define BT_HFP_CALL_PRIVATE_EN          1   //是否使能私密接听与蓝牙接听切换功能
+#define BT_HFP_CALL_PRIVATE_EN          0   //是否使能私密接听与蓝牙接听切换功能
 #define BT_HFP_CALL_PRIVATE_FORCE_EN    0   //是否强制使用私密接听（手机端接听）
 #define BT_HFP_RING_NUMBER_EN           0   //是否支持来电报号
-#define BT_HFP_INBAND_RING_EN           1   //是否支持手机来电铃声（部分android不支持，默认用本地RING提示音）
+#define BT_HFP_INBAND_RING_EN           0   //是否支持手机来电铃声（部分android不支持，默认用本地RING提示音）
 #define BT_HFP_BAT_REPORT_EN            0   //是否支持电量显示 (上传电量给手机显示)
-#define BT_HFP_MSBC_EN                  1   //是否打开宽带语音功能
-#define BT_HFP_3WAY_CTRL_EN             1   //是否使能三方通话管理
-#define BT_HFP_SWITCH_EN                1   //是否使能通话切换功能，包括主动切换和哪边接听哪边出声
+#define BT_HFP_MSBC_EN                  0   //是否打开宽带语音功能
+#define BT_HFP_3WAY_CTRL_EN             0   //是否使能三方通话管理
+#define BT_HFP_SWITCH_EN                0   //是否使能通话切换功能，包括主动切换和哪边接听哪边出声
 #define BT_VOIP_REJECT_EN               0   //网络电话不建立SCO功能使能,使用时需A2DP断开 (网络电话：微信通话，QQ通话等)
-#define BT_A2DP_PROFILE_DEFAULT_EN      1   //蓝牙音频服务是否默认打开
-#define BT_A2DP_VOL_CTRL_EN             1   //是否支持A2DP音量与手机同步
+#define BT_A2DP_PROFILE_DEFAULT_EN      0   //蓝牙音频服务是否默认打开
+#define BT_A2DP_VOL_CTRL_EN             0   //是否支持A2DP音量与手机同步
 #define BT_A2DP_RECON_EN                0   //是否支持A2DP控制键（播放/暂停、上下曲键）回连
-#define BT_AVDTP_DELAY_REPORT_EN        1   //是否上报当前延迟给手机进行音视频同步
-#define BT_SCO_DBG_EN                   1   //是否打开无线SPP调试通话参数功能
+#define BT_AVDTP_DELAY_REPORT_EN        0   //是否上报当前延迟给手机进行音视频同步
+#define BT_SCO_DBG_EN                   0   //是否打开无线SPP调试通话参数功能
 #define BT_CONNECTED_AUTO_PLAY_EN       0   //是否打开蓝牙连接后自动播放音乐功能
-#define BT_ID3_TAG_EN                   1   //是否获取蓝牙ID3信息,蓝牙ID3信息会从bt_id3_tag_callback函数中输出(需要音乐播放器打开蓝牙歌词支持)
+#define BT_ID3_TAG_EN                   0   //是否获取蓝牙ID3信息,蓝牙ID3信息会从bt_id3_tag_callback函数中输出(需要音乐播放器打开蓝牙歌词支持)
 #define BT_SINGLE_SLEEP_LPW_EN          0   //是否打开单模进休眠关bt省电
-#define BT_CONNECT_REQ_FROM_WATCH_EN    1   //是否使能一键双连BT连接请求由手表发起
+#define BT_CONNECT_REQ_FROM_WATCH_EN    0   //是否使能一键双连BT连接请求由手表发起
 #define BT_HID_ONLY_FOR_IOS_EN          0   //是否使能安卓手机不建立HID
 
 /*****************************************************************************
  * Module    : BLE功能配置
  *****************************************************************************/
-#define LE_EN                           1   //是否打开BLE功能
-#define LE_PAIR_EN                      1   //是否使能BLE的加密配对
-#define LE_SM_SC_EN                     1   //是否使能BLE的加密连接，需同时打开LE_PAIR_EN。一键双联需要打开此配置。
-#define LE_ADV_POWERON_EN               1   //是否上电默认打开BLE广播
+#define LE_EN                           0   //是否打开BLE功能
+#define LE_PAIR_EN                      0   //是否使能BLE的加密配对
+#define LE_SM_SC_EN                     0   //是否使能BLE的加密连接，需同时打开LE_PAIR_EN。一键双联需要打开此配置。
+#define LE_ADV_POWERON_EN               0   //是否上电默认打开BLE广播
 #define LE_BQB_RF_EN                    0   //BLE DUT测试模式，使用串口通信（仅用于BQB RFPHY测试）
 #define LE_ANCS_IGNORE_EXITED_NEWS_EN   0 //是否打开忽略已存在ANCS消息
 
@@ -306,10 +311,10 @@
 #define USE_APP_TYPE                    USE_AB_APP //选择手表应用app类型
 
 //ANCS
-#define LE_ANCS_CLIENT_EN               1   //是否打开ANCS Clients
-#define LE_ANCS_MANUAL_EN               1   //是否需要手动打开ancs, 需要调用发起ancs连接的相关接口
+#define LE_ANCS_CLIENT_EN               0   //是否打开ANCS Clients
+#define LE_ANCS_MANUAL_EN               0   //是否需要手动打开ancs, 需要调用发起ancs连接的相关接口
 //AMS
-#define LE_AMS_CLIENT_EN                1   //是否打开AMS Clients
+#define LE_AMS_CLIENT_EN                0   //是否打开AMS Clients
 
 #define LE_ADV0_EN                      0   //是否打开无连接广播功能
 #define LE_WIN10_POPUP                  0   //是否打开win10 swift pair快速配对
@@ -338,16 +343,16 @@
 #define BT_SCO_DUMP_EN                  0                           //是否通过HART DUMP通话数据, 需要打开HUART调EQ功能。1：dump近端算法前后数据，2：dump远端降噪前后数据
 #define BT_SCO_MAV_EN                   0                           //是否打开蓝牙通话变声功能
 
-#define BT_PLC_EN                       1
+#define BT_PLC_EN                       0
 #define BT_ANL_GAIN                     xcfg_cb.bt_anl_gain         //MIC模拟增益(0~23)
 #define BT_DIG_GAIN                     xcfg_cb.bt_dig_gain         //MIC数字增益(0-63), step: 0.5db
 #define BT_CALL_MAX_GAIN                xcfg_cb.bt_call_max_gain    //配置通话时DAC最大模拟增益
 
-#define BT_AEC_EN                       1
+#define BT_AEC_EN                       0
 #define BT_ECHO_LEVEL                   xcfg_cb.bt_echo_level       //回声消除级别（级别越高，回声衰减越明显，但通话效果越差）(0~15)
 #define BT_FAR_OFFSET                   xcfg_cb.bt_far_offset       //远端补偿值(0~255)
 
-#define BT_ALC_EN                       1                           //是否使能ALC
+#define BT_ALC_EN                       0                           //是否使能ALC
 #define BT_ALC_FADE_IN_DELAY            26                          //近端淡入延时(n*7.5ms)
 #define BT_ALC_FADE_IN_STEP             1                           //近端淡入速度(64ms)
 #define BT_ALC_FADE_OUT_DELAY           2                           //远端淡入延时(n*7.5ms)
@@ -355,7 +360,7 @@
 #define BT_ALC_VOICE_THR                0x30000
 
 //通话近端降噪算法(耳机MIC采集数据降噪)
-#define BT_SCO_NR_EN					1	                        //是否打开AEC硬件的AINS3降噪
+#define BT_SCO_NR_EN					0	                        //是否打开AEC硬件的AINS3降噪
 #define BT_SCO_NR_LEVEL				    xcfg_cb.bt_sco_nr_level	    //0-15级（默认0级）
 #define BT_SCO_NR_TRUMPET_EN            xcfg_cb.bt_sco_nr_trumpet_en
 
@@ -532,7 +537,7 @@
 
 #define WARNING_POWER_ON                0
 #define WARNING_POWER_OFF               0
-#define WARNING_BT_INCALL               1            //是否打开蓝牙来电提示音
+#define WARNING_BT_INCALL               0            //是否打开蓝牙来电提示音
 
 /*****************************************************************************
  * Module    :外接加密芯片security_pay配置

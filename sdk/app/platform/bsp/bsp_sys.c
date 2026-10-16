@@ -540,10 +540,11 @@ void bsp_sys_init(void)
     /// enable user timer for display & dac
     sys_set_tmr_enable(1, 1);
 
+#if BT_STACK_EN
     bt_init();
-
 #if BT_BACKSTAGE_EN
     func_bt_init();
+#endif
 #endif
 
     dac_init();

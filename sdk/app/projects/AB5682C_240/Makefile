@@ -43,10 +43,12 @@ $(PT_FW_STAMP):
 	mkdir -p $(dir $@)
 	printf '%s\n%s\n%s\n' '$(PT_FW_HASH)' '$(PT_FW_DIRTY)' '$(PT_BUILD_UNIX)' > $@
 
+# 第二遍 -lplatform：关掉 HFP 后，libbtstack 里的 ota 引用要等协议栈库扫完才能从 libplatform 解开。
 LIBS := \
 	-L../../platform/libs \
 	-lplatform \
 	-lbtstack \
+	-lplatform \
 	-ldrivers \
 	-lcodecs \
 	-lgui \
