@@ -127,11 +127,10 @@
 //   AT+IPR=460800 失败则改发 AT+IPR=921600。主机 CTRL SET_BAUD(921600) 也可切回。
 #define UART1_IPR_SWITCH_EN             1
 #define UART1_IPR_TARGET                460800
-/* 0: UART1 RX 走中断。1: 回到主循环轮询。
+/* 0: UART1 RX 走向量 14 的普通中断（register_isr，不升 FIQ）。1: 主循环轮询。
    UART1 没有 DMA 地址（sfr.h 只有 CON/CPND/BAUD/DATA）。
-   手册第 9 章 p.68 的 UART0 位定义，SDK 原样用在 UART1CON：
-   RX_BCNT[13:11] 最多 4 字节，RXPND bit9，RXIE bit2，RX_4BUF_ERROR bit15。
-   中断号 14，手册 p.8。SPI1 是中断 20、p.9，DMA 用 SPI1DMAADR，不共用。 */
+   手册第 9 章 p.68：RX_BCNT[13:11] 最多 4 字节，RXPND bit9，RXIE bit2。
+   中断号 14，手册 p.8。SPI 已是 FIQ，同级再挂一条 FIQ 会把这条中断挤掉。 */
 #ifndef PT_UART1_RX_POLL
 #define PT_UART1_RX_POLL                0
 #endif

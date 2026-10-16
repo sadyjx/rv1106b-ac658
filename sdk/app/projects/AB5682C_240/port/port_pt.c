@@ -1998,7 +1998,7 @@ void pt_poll(void)
     u32 now;
 
     /* 中断模式由向量 14 收。主循环再读 DATA 会和它抢 4 字节缓冲。
-       轮询回退（PT_UART1_RX_POLL=1）才在这里排空。SPI FIQ 里中断进不来，抄环仍排。 */
+       轮询回退（PT_UART1_RX_POLL=1）才在这里排空。SPI 在 FIQ 里，这条 IRQ 进不来，抄环仍排。 */
 #if PT_UART1_RX_POLL
     spi_uart_drain_slices(0);
 #endif

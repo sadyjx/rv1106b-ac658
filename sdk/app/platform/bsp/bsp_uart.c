@@ -22,16 +22,12 @@ static uint32_t hsuart_dma_tx_buf[HSUART_DMA_BUF_LEN];
 #endif
 
 
-//UART中断处理
+/* 向量 14 用 register_isr，不升成 FIQ。
+   SPI 与 BT 已经是 FIQ（SPI_SLAVE_IRQ_PR=1）。同级 FIQ 插不进来，
+   0cce94b6 上 AT 的 OK 一直进不了环。 */
 #if (UART0_MODULE_EN | UART1_MODULE_EN | HSUART_MODULE_EN)
-#if PT_UART1_RX_POLL
-AT(.com_text.uart)
+AT(.com_text.isr)
 void uart_isr(void)
-#else
-/* pr=1 必须是 FIQ，并且放在公共区。主循环关的是 PICCON bit0，挡不住这条。 */
-AT(.com_text.isr) FIQ
-void uart_isr(void)
-#endif
 {
     uint32_t uart_read_data;
     uint8_t uart_buf;
@@ -279,15 +275,11 @@ bool bsp_uart_init(const uart_cfg_t *cfg, uint32_t baudrate, uart_isr_rece_callb
         PICPR &= ~BIT(IRQ_HSUART_VECTOR);                       //配置中断优先级
         PICEN |= BIT(IRQ_HSUART_VECTOR);
     } else {
-#if PT_UART1_RX_POLL
 #if (UART0_MODULE_EN | UART1_MODULE_EN)
-        register_isr(IRQ_UART_VECTOR, uart_isr);                // 注册串口中断
+        register_isr(IRQ_UART_VECTOR, uart_isr);
 #endif
-        PICPR &= ~BIT(IRQ_UART_VECTOR);                         //配置中断优先级
+        PICPR &= ~BIT(IRQ_UART_VECTOR);
         PICEN |= BIT(IRQ_UART_VECTOR);
-#else
-        sys_irq_init(IRQ_UART_VECTOR, 1, uart_isr);
-#endif
     }
 
     return true;
