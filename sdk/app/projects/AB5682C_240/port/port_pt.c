@@ -1515,7 +1515,7 @@ static void put_fw_info(u8 *p)
 static void on_ctrl(const spi_frame_t *in)
 {
     u8 sub;
-    u8 b[32];
+    u8 b[40];
     u32 baud;
 
     if (in->len < 1) {
