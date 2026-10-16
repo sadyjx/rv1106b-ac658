@@ -2,10 +2,19 @@
 #include "port_spi_slave.h"
 #include "port_uart1.h"
 
-/* 下行环 8KB。SRAM 余量是主栈，不能把环放进 .bss。
-   与上行环一样放 .disp。DMA 只能稳妥打 SRAM，所以 BLK_DN 先抄进 dn_bounce。 */
-#define PT_RX_CAP       8192
+/* 下行环 16KB，放 .disp（NOLOAD）。SRAM 余量是主栈，环不进 .bss。
+   GUI_EN=0 时 .disp.* 被丢掉，60KB 显示 RAM 只被上下行环占用：
+   上行 16KB + 下行 16KB = 32KB。
+   索引是自由递增的 u16，下标用 PT_RX_MASK，容量必须是 2 的幂，所以不能是 12KB。
+   spi_flow 的 ack / 窗口用 int16_t 距离。满环占用一旦到 32768，
+   这个距离会变成 -32768，ACK 和窗口判断会错，所以也不能是 32KB
+   （32KB 本身放得进 .disp：16KB+32KB=48KB / 60KB）。
+   DMA 仍只写 SRAM 里的 dn_bounce（2KB），不跟着环变大。
+   STATUS [11..12] 写的就是 PT_RX_CAP，主机门闩按这个值算空闲。 */
+#define PT_RX_CAP       16384
 #define PT_RX_MASK      (PT_RX_CAP - 1)
+_Static_assert((PT_RX_CAP & (PT_RX_CAP - 1)) == 0, "PT_RX_CAP must be power of two");
+_Static_assert(PT_RX_CAP <= 16384, "PT_RX_CAP exceeds signed spi_flow window");
 #define PT_DN_BOUNCE    2048
 /* 上行环 16KB。SRAM 余量是主栈（约 0xF64），再加大 BSS 会吃栈。
    环放 .disp（显示 RAM，CPU 可读写）。SPI1 只有一个 DMA 地址，
