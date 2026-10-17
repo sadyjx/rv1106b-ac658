@@ -843,10 +843,22 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
     dma_started = 0;
     SPI1CPND = BIT(16);
     SPI1CON |= BIT(7);
-    /* DMA 期间不是逐字节控制帧。INT 保持低，避免主机用控制帧去读 MISO。 */
-    PHY_INT_LOW();
     pt_phase = PT_PH_DMA;
     GLOBAL_INT_RESTORE();
+    /* 武装脉冲（与控制帧 INT 区分）：
+       控制帧首字节把 PHY_INT 拉低；回复装好后拉高并保持，直到下一帧首字节。
+       DMA 寄存器写完之后这里打一段高脉冲再拉低。主机看到「升高后在数毫秒内回落」
+       才发 BLK 突发。未看到脉冲就拉 CS，上升沿仍走 dma_abort（dma_started==0）。
+       脉冲结束后 INT 保持低，避免主机把 DMA 等待当成「控制回复已就绪」。
+       176MHz 下空转约 1–3ms，短于回复粘高（主机把 ≥8ms 的高当成回复）。 */
+    PHY_INT_HIGH();
+    {
+        volatile u32 n;
+        for (n = 0; n < 80000u; n++)
+            ;
+    }
+    if (dma_on && !dma_started)
+        PHY_INT_LOW();
 }
 
 /* 调用方已经关中断，或本函数自己先关掉字节中断。
@@ -1154,9 +1166,11 @@ static void on_blk_up(const spi_frame_t *in)
     }
     if (sub == SPI_BLK_ARMGO) {
         /* ARM+GO 合一帧：校验同 ARM，过了立刻按 GO 武装 DMA，省一拍控制帧。
-           成功时不装回复（dma_kick 拉高 PHY_INT 表示可以发块），块结果仍由
-           finish_dma 装进 MISO，随下一帧控制帧带回。拒绝路径（BUSY/OFFSET/
-           TOO_BIG）都有回复，且进幂等表；成功的同一 seq 重发被 go_up_seq 挡住。 */
+           成功时不装回复。dma_kick 在 DMA 就绪后打 PHY_INT 高脉冲再拉低，
+           主机凭这枚脉冲决定何时突发（不是 xfer-delay，也不是 INT 连续低）。
+           块结果仍由 finish_dma 装进 MISO，随下一帧控制帧带回。拒绝路径
+           （BUSY/OFFSET/TOO_BIG）装回复并把 INT 拉高保持。同一 seq 重发被
+           go_up_seq 挡住。未武装时 CS 升起仍记中止。 */
         if (in->len < 8) {
             err_code(in->seq, SPI_ERR_BAD_LEN);
             return;
