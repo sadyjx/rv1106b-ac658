@@ -823,6 +823,26 @@ static void dma_tx_flush(void)
     SPI1CPND = BIT(16);
 }
 
+/* 脉冲空转在 SPI FIQ 里，普通 UART IRQ 插不进来。这里不能靠中断收数。
+   硬件 FIFO 约 16 字节，460800 下大约 0.35ms 就满；空转连续数毫秒时，
+   多出来的字节被硬件丢掉，到不了软件环，rx_drop 也不涨。
+   空转次数不能砍：主机把 200us–50ms 的高电平认成武装脉冲。
+   512 次远短于 0.35ms（整段 80000 次大约 1–6ms），到点就把 FIFO 搬进环。 */
+AT_SPI
+static void dma_kick_drain_uart(void)
+{
+    u8 i;
+    u8 n;
+
+    for (i = 0; i < 4; i++) {
+        n = uart1_poll_rx_cap(PT_UART_SLICE);
+        if (n > c_uart)
+            c_uart = n;
+        if (n < PT_UART_SLICE)
+            break;
+    }
+}
+
 AT_SPI
 static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
 {
@@ -852,13 +872,18 @@ static void dma_kick(u8 *ptr, u16 len, u8 rxsel)
        DMA 寄存器写完之后这里打一段高脉冲再拉低。主机看到「升高后在数毫秒内回落」
        才发 BLK 突发。未看到脉冲就拉 CS，上升沿仍走 dma_abort（dma_started==0）。
        脉冲结束后 INT 保持低，避免主机把 DMA 等待当成「控制回复已就绪」。
-       176MHz 下空转约 1–3ms，短于回复粘高（主机把 ≥8ms 的高当成回复）。 */
+       176MHz 下空转约 1–3ms，短于回复粘高（主机把 ≥50ms 的高当成回复）。
+       空转期间 UART IRQ 进不来，必须主动排 FIFO，见 dma_kick_drain_uart。 */
     PHY_INT_HIGH();
+    dma_kick_drain_uart();
     {
         volatile u32 n;
-        for (n = 0; n < 80000u; n++)
-            ;
+        for (n = 0; n < 80000u; n++) {
+            if ((n & 511u) == 511u)
+                dma_kick_drain_uart();
+        }
     }
+    dma_kick_drain_uart();
     if (dma_on && !dma_started)
         PHY_INT_LOW();
 }
