@@ -2,22 +2,24 @@
 #include "port_spi_slave.h"
 #include "port_uart1.h"
 
-/* 下行环 16KB，放 .disp（NOLOAD）。SRAM 余量是主栈，环不进 .bss。
-   GUI_EN=0 时 .disp.* 被丢掉，60KB 显示 RAM 只被上下行环占用：
-   上行 16KB + 下行 16KB = 32KB。
-   索引是自由递增的 u16，下标用 PT_RX_MASK，容量必须是 2 的幂，所以不能是 12KB。
-   spi_flow 的 ack / 窗口用 int16_t 距离。满环占用一旦到 32768，
-   这个距离会变成 -32768，ACK 和窗口判断会错，所以也不能是 32KB
-   （32KB 本身放得进 .disp：16KB+32KB=48KB / 60KB）。
+/* 下行环放 .disp（NOLOAD）。SRAM 余量是主栈，环不进 .bss，扩环不吃 remain。
+   GUI_EN=0 时 .disp.* 被丢掉，60KB 显示 RAM 只被上下行环占用。
+   上行 16KB。下行物理缓冲 32KB：16+32=48KB / 60KB，再大的 2 次幂放不下。
+   索引是自由递增的 u16，下标用 PT_RX_MASK，物理大小必须是 2 的幂。
+   65536 只能被 2 的幂整除，所以不能改成 24KB / 40KB。
+   spi_flow 的 ack / 窗口用 int16_t 距离。两个游标相差正好 32768 时，
+   这个距离会变成 -32768，ACK 和窗口判断会反。可用字节因此停在 32767，
+   物理缓冲仍是 32768，永远留 1 字节。40KB 整段仍装不下，主机必须边到边抽。
    DMA 写 SRAM 里的 dn_bounce。一块尽量装下一整包 MIPRD（4096 正文加帧头），
    所以中转是 4224 而不是 2048。仍在 .bss，不进 .disp 环。
    spi_blk_dn_dma_len 把长度收成 32 的倍数，4224 能让一次 DMA 到 4192。
-   单块 4192 小于 int16 窗口，环容量仍是 16384，不碰到 32768。
-   STATUS [11..12] 写的就是 PT_RX_CAP，主机门闩按这个值算空闲。 */
-#define PT_RX_CAP       16384
-#define PT_RX_MASK      (PT_RX_CAP - 1)
-_Static_assert((PT_RX_CAP & (PT_RX_CAP - 1)) == 0, "PT_RX_CAP must be power of two");
-_Static_assert(PT_RX_CAP <= 16384, "PT_RX_CAP exceeds signed spi_flow window");
+   STATUS [11..12] 写的是可用容量 PT_RX_CAP（32767），主机门闩按这个值算空闲。 */
+#define PT_RX_SIZE      32768
+#define PT_RX_MASK      (PT_RX_SIZE - 1)
+#define PT_RX_CAP       (PT_RX_SIZE - 1)
+_Static_assert((PT_RX_SIZE & (PT_RX_SIZE - 1)) == 0, "PT_RX_SIZE must be power of two");
+_Static_assert(PT_RX_CAP == 32767, "usable cap must stay inside the signed window");
+_Static_assert(PT_RX_CAP < PT_RX_SIZE, "leave one byte so occupancy never reaches 32768");
 #define PT_DN_BOUNCE    4224
 _Static_assert(PT_DN_BOUNCE > 4096, "dn_bounce must cover one 4096 MIPRD");
 _Static_assert(PT_DN_BOUNCE < 8192, "dn_bounce eats the main stack");
@@ -50,7 +52,7 @@ extern u32 __sram_size, __comm_size, __bss_size;
 AT_SPI
 static void dma_hw_byte(void);
 
-static u8  rx_mem[PT_RX_CAP] AT(.pt.rxring);
+static u8  rx_mem[PT_RX_SIZE] AT(.pt.rxring);
 static u8  dn_bounce[PT_DN_BOUNCE] __attribute__((aligned(4)));
 static u8  tx_bounce[PT_TX_BOUNCE] __attribute__((aligned(4)));
 static u8  tx_mem[PT_TX_CAP] AT(.pt.txring);
@@ -151,7 +153,7 @@ static u8  ring_gen;
 static u8  dma_gen;
 
 #if PT_BLK_DN_PAD
-static u8 dn_pad_mem[PT_RX_CAP];
+static u8 dn_pad_mem[PT_RX_SIZE];
 #endif
 
 static u16 tx_used(void)
@@ -1407,7 +1409,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         flow.rx_end = (u16)(flow.rx_base + (u16)(snap_w - snap_r));
         GLOBAL_INT_RESTORE();
         logical = (u32)snap_r + (u32)(u16)(flow.rx_next - flow.rx_base);
-        /* 低 14 位相同不算同一下标：差 16384 的倍数会从上一圈起抄。 */
+        /* 低 15 位相同不算同一下标：差 32768 会从上一圈起抄。比较用完整 u16。 */
         if (rx_dn_phys != RX_DN_IDX_INVALID && rx_dn_phys != (u16)logical)
             rx_dn_phys = RX_DN_IDX_INVALID;
         pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : logical;
