@@ -1166,6 +1166,10 @@ void spi_slave_log(void)
     len = log_len;
     err = log_err;
     log_pend = 0;
+    /* 正常应答不打：每帧一行约 90 字节，1.5Mbaud 上约 0.6ms，主循环被拖慢，回复来不及装。
+       只留解码失败（cmd=0，短帧/CRC/格式）和错误应答（0xFF / err!=0）。 */
+    if (cmd != 0 && cmd != SPI_CMD_ERR && err == 0)
+        return;
     now = co_tick_get();
     if (have && cmd == last_cmd && seq == last_seq && len == last_len && err == last_err &&
         (u32)(now - last_ms) < 1000) {
