@@ -305,7 +305,28 @@ int spi_flow_rx_ack(spi_flow_t *f, uint16_t rx_ack, int *rewind)
     if (f->hist >= 2 && (int16_t)(rx_ack - f->e2) < 0) {
         f->rx_next = rx_ack;
         f->e1 = rx_ack;
+        f->stall = 0;
         *rewind = 1;
+        return 0;
+    }
+    /* 尾部丢包：空回复不更新 E1/E2，最后一段丢了又没有新数据时上面那条永远不触发。
+       同一个落后的 ack 连着两次就从 ack 重发。主机只收顺序数据，多发不出错。
+       ack 落在 rx_base 之前时那段已经从环里丢了，不能回退过去。 */
+    if ((int16_t)(rx_ack - f->rx_next) < 0 && (int16_t)(rx_ack - f->rx_base) >= 0) {
+        if (f->stall && f->stall_ack == rx_ack) {
+            f->stall++;
+        } else {
+            f->stall_ack = rx_ack;
+            f->stall = 1;
+        }
+        if (f->stall >= 2) {
+            f->rx_next = rx_ack;
+            f->e1 = rx_ack;
+            f->stall = 0;
+            *rewind = 2;
+        }
+    } else {
+        f->stall = 0;
     }
     return 0;
 }
@@ -334,6 +355,7 @@ void spi_flow_rx_restart(spi_flow_t *f, uint16_t at)
     f->e1 = at;
     f->e2 = at;
     f->hist = 0;
+    f->stall = 0;
 }
 
 SPI_SRAM_FN

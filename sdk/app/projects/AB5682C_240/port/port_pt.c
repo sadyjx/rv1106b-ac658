@@ -845,7 +845,8 @@ static void on_xfer(const spi_frame_t *in)
             out[7 + i] = rx_mem[(pos + i) & PT_RX_MASK];
     }
     xd_push(1, in->seq, rx_ack, xd_base0, xd_next0, flow.rx_next, xd_e1, xd_e2, xd_hist,
-            (u8)((rewind ? 0x01 : 0) | (rx_ack != xd_next0 ? 0x08 : 0) | (nsend ? 0x10 : 0)), nsend);
+            (u8)((rewind ? 0x01 : 0) | (rewind == 2 ? 0x20 : 0) | (rx_ack != xd_next0 ? 0x08 : 0) |
+                 (nsend ? 0x10 : 0)), nsend);
     spi_flow_rx_emit(&flow, nsend, nsend ? 1 : 0);
     if (nsend && rx_dn_phys != RX_DN_IDX_INVALID)
         rx_dn_phys = (u16)(rx_dn_phys + nsend);

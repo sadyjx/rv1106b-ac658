@@ -109,6 +109,9 @@ typedef struct {
     uint16_t e1;
     uint16_t e2;
     uint8_t  hist;
+    /* 尾部规则：同一个落后的 ack 连着出现的次数，见 spi_flow_rx_ack。 */
+    uint16_t stall_ack;
+    uint8_t  stall;
 } spi_flow_t;
 
 uint16_t spi_crc16(const uint8_t *data, size_t len);
@@ -141,6 +144,8 @@ void spi_flow_init(spi_flow_t *f);
 int  spi_flow_tx_plan(const spi_flow_t *f, uint16_t tx_off, uint16_t len,
                       uint16_t space, uint16_t *skip, uint16_t *take, int *is_short);
 void spi_flow_tx_commit(spi_flow_t *f, uint16_t n);
+/* *rewind：1 = E2 规则（倒数第二段没被确认）；2 = 尾部规则（ack 落后 rx_next，
+   连着两个请求没前进，最后一段丢了又没有新数据推它）。 */
 int  spi_flow_rx_ack(spi_flow_t *f, uint16_t rx_ack, int *rewind);
 /* BLK_DN window: ack still inside the retained span [rx_base, rx_next] (mod 65536).
    Behind the emit cursor is a legal retransmit start. Ahead of rx_next is not.

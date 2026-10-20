@@ -112,6 +112,43 @@ static void test_rx_rewind(void)
     expect(spi_flow_rx_ack(&f, 200, &rewind) != 0, "ack ahead is OFFSET");
 }
 
+static void test_rx_tail_stall(void)
+{
+    spi_flow_t f;
+    int rewind = 0;
+
+    spi_flow_init(&f);
+    f.rx_end = 30;
+    expect(spi_flow_rx_ack(&f, 0, &rewind) == 0 && !rewind, "tail: first ack");
+    spi_flow_rx_emit(&f, 30, 1);
+    expect(f.rx_next == 30 && f.hist == 1, "tail: only frame out, nothing after it");
+
+    expect(spi_flow_rx_ack(&f, 0, &rewind) == 0 && !rewind, "tail: first repeat waits");
+    spi_flow_rx_emit(&f, 0, 0);
+    expect(spi_flow_rx_ack(&f, 0, &rewind) == 0 && rewind == 2, "tail: second repeat rewinds");
+    expect(f.rx_next == 0 && f.stall == 0, "tail: rx_next back to ack");
+
+    spi_flow_rx_emit(&f, 30, 1);
+    expect(spi_flow_rx_ack(&f, 30, &rewind) == 0 && !rewind && f.stall == 0, "tail: resent frame acked");
+
+    /* ack behind rx_base: the bytes are gone, never rewind there */
+    spi_flow_init(&f);
+    f.rx_base = 100;
+    f.rx_next = 130;
+    f.rx_end = 130;
+    expect(spi_flow_rx_ack(&f, 50, &rewind) == 0 && !rewind, "tail: stale ack once");
+    expect(spi_flow_rx_ack(&f, 50, &rewind) == 0 && !rewind, "tail: stale ack twice");
+    expect(f.rx_next == 130, "tail: no rewind behind rx_base");
+
+    /* ack moving forward resets the count */
+    spi_flow_init(&f);
+    f.rx_end = 100;
+    spi_flow_rx_emit(&f, 40, 1);
+    expect(spi_flow_rx_ack(&f, 10, &rewind) == 0 && !rewind, "tail: ack 10");
+    expect(spi_flow_rx_ack(&f, 20, &rewind) == 0 && !rewind, "tail: ack 20 moved");
+    expect(spi_flow_rx_ack(&f, 20, &rewind) == 0 && rewind == 2, "tail: ack 20 repeated");
+}
+
 static void test_blk_dn_dma_len(void)
 {
     expect(spi_blk_dn_dma_len(2047) == 2016, "2047 drops the partial tail");
@@ -226,6 +263,7 @@ int main(void)
     test_crc_and_frame();
     test_tx_plan();
     test_rx_rewind();
+    test_rx_tail_stall();
     test_blk_dn_dma_len();
     test_blk_window();
     test_session_dedup();
