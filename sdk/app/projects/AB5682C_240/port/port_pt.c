@@ -108,6 +108,88 @@ static u16 c_blk_ok, c_blk_fail, c_rewind, c_hs_fail;
 static u16 c_spi_reset, c_blk_abort;
 static u32 boot_at;
 
+/* XFER / BLK_DN 下行流水诊断环（只记录，不改数据路径），CTRL sub 10 读。
+   kind 1=XFER 已处理 3=BLK_DN ARM 4=BLK_DN DMA 发完 5=FLUSH 清 RX。
+   fl bit0 回退 bit1 BLK_DN 从 ack 重启 bit2 偏移错 bit3 ack!=处理前 rx_next bit4 带数据。
+   next1：XFER/ARM 为处理 ack 之后、发数据之前的 rx_next（即本帧 rx_off）；DMA 发完为发完后的 rx_next。
+   内容不变的空闲 XFER 并进上一条（rep 计数），40 条才能盖住几秒的卡顿。 */
+#define XD_SLOTS 40
+typedef struct {
+    u16 seq;
+    u16 ack;
+    u16 base0;
+    u16 next0;
+    u16 next1;
+    u16 e1;
+    u16 e2;
+    u16 end;
+    u16 rep;
+    u16 n;
+    u8  hist;
+    u8  kind;
+    u8  fl;
+    u8  pad;
+} pt_xd_t;
+static pt_xd_t xd[XD_SLOTS];
+static u8  xd_head;
+static u8  xd_count;
+static u16 xd_total;
+
+AT_SPI
+static void xd_push(u8 kind, u16 seq, u16 ack, u16 base0, u16 next0, u16 next1, u16 e1, u16 e2, u8 hist, u8 fl,
+                    u16 n)
+{
+    pt_xd_t *e;
+
+    xd_total++;
+    if (kind == 1 && n == 0 && !(fl & 1) && xd_count) {
+        e = &xd[(u8)((xd_head + XD_SLOTS - 1) % XD_SLOTS)];
+        if (e->kind == 1 && e->n == 0 && e->ack == ack && e->next0 == next0 && e->next1 == next1 &&
+            e->end == flow.rx_end && e->fl == fl && e->hist == hist) {
+            if (e->rep != 0xFFFF)
+                e->rep++;
+            e->seq = seq;
+            return;
+        }
+    }
+    e        = &xd[xd_head];
+    e->seq   = seq;
+    e->ack   = ack;
+    e->base0 = base0;
+    e->next0 = next0;
+    e->next1 = next1;
+    e->e1    = e1;
+    e->e2    = e2;
+    e->end   = flow.rx_end;
+    e->rep   = 0;
+    e->n     = n;
+    e->hist  = hist;
+    e->kind  = kind;
+    e->fl    = fl;
+    e->pad   = 0;
+    xd_head  = (u8)((xd_head + 1) % XD_SLOTS);
+    if (xd_count < XD_SLOTS)
+        xd_count++;
+}
+
+static void xd_fill(const pt_xd_t *e, u8 *o)
+{
+    spi_put_be16(o + 0, e->seq);
+    spi_put_be16(o + 2, e->ack);
+    spi_put_be16(o + 4, e->base0);
+    spi_put_be16(o + 6, e->next0);
+    spi_put_be16(o + 8, e->next1);
+    spi_put_be16(o + 10, e->e1);
+    spi_put_be16(o + 12, e->e2);
+    spi_put_be16(o + 14, e->end);
+    spi_put_be16(o + 16, e->rep);
+    spi_put_be16(o + 18, e->n);
+    o[20] = e->hist;
+    o[21] = e->kind;
+    o[22] = e->fl;
+    o[23] = 0;
+}
+
 static volatile u8 dma_on;
 static volatile u8 dma_done;
 static volatile u8 dma_abort;
@@ -712,15 +794,23 @@ static void on_xfer(const spi_frame_t *in)
     u8 out[SPI_PAYLOAD_MAX];
     u16 nsend;
     u16 unsent;
+    u16 xd_base0, xd_next0, xd_e1, xd_e2;
+    u8  xd_hist;
 
     if (spi_xfer_parse(in->data, in->len, &tx_off, &rx_ack, &pl, &dlen, &err) != 0) {
         err_code(in->seq, err);
         return;
     }
     sync_rx_end();
+    xd_base0 = flow.rx_base;
+    xd_next0 = flow.rx_next;
+    xd_e1    = flow.e1;
+    xd_e2    = flow.e2;
+    xd_hist  = flow.hist;
     {
         u16 old_base = flow.rx_base;
         if (spi_flow_rx_ack(&flow, rx_ack, &rewind) != 0) {
+            xd_push(1, in->seq, rx_ack, xd_base0, xd_next0, flow.rx_next, xd_e1, xd_e2, xd_hist, 0x04, 0);
             err_off(in->seq);
             return;
         }
@@ -754,6 +844,8 @@ static void on_xfer(const spi_frame_t *in)
         for (i = 0; i < nsend; i++)
             out[7 + i] = rx_mem[(pos + i) & PT_RX_MASK];
     }
+    xd_push(1, in->seq, rx_ack, xd_base0, xd_next0, flow.rx_next, xd_e1, xd_e2, xd_hist,
+            (u8)((rewind ? 0x01 : 0) | (rx_ack != xd_next0 ? 0x08 : 0) | (nsend ? 0x10 : 0)), nsend);
     spi_flow_rx_emit(&flow, nsend, nsend ? 1 : 0);
     if (nsend && rx_dn_phys != RX_DN_IDX_INVALID)
         rx_dn_phys = (u16)(rx_dn_phys + nsend);
@@ -1124,6 +1216,7 @@ static void finish_dma(void)
         dn_diag_note_emit(start, dma_len);
         spi_flow_rx_emit(&flow, dma_len, 1);
         sync_rx_end();
+        xd_push(4, dma_seq, 0, flow.rx_base, start, flow.rx_next, flow.e1, flow.e2, flow.hist, 0x10, dma_len);
         if (rx_dn_phys == RX_DN_IDX_INVALID)
             rx_dn_phys = (u16)(rx_idx_u32(start) + dma_len);
         else
@@ -1325,6 +1418,8 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     int rewind = 0;
     u8 b[11];
     u32 pos;
+    u16 xd_base0, xd_next0, xd_e1, xd_e2;
+    u8  xd_hist, xd_fl = 0;
 
     if (!in)
         return;
@@ -1399,9 +1494,15 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         return;
     }
     sync_rx_end();
+    xd_base0 = flow.rx_base;
+    xd_next0 = flow.rx_next;
+    xd_e1    = flow.e1;
+    xd_e2    = flow.e2;
+    xd_hist  = flow.hist;
     {
         u16 old_base = flow.rx_base;
         if (spi_flow_rx_ack(&flow, rx_ack, &rewind) != 0) {
+            xd_push(3, in->seq, rx_ack, xd_base0, xd_next0, flow.rx_next, xd_e1, xd_e2, xd_hist, 0x04, max_len);
             dn_err_off(in->seq);
             return;
         }
@@ -1416,13 +1517,17 @@ void pt_fast_blk_dn(const spi_frame_t *in)
        of rx_next already failed in spi_flow_rx_ack. Ack behind rx_base is
        gone from the ring. BUSY above blocks a second ARM while DMA runs. */
     if (!spi_flow_rx_blk_window(&flow, rx_ack)) {
+        xd_push(3, in->seq, rx_ack, xd_base0, xd_next0, flow.rx_next, xd_e1, xd_e2, xd_hist, 0x04, max_len);
         dn_err_off(in->seq);
         return;
     }
     if ((int16_t)(rx_ack - flow.rx_next) < 0) {
         spi_flow_rx_restart(&flow, rx_ack);
         rx_dn_phys = RX_DN_IDX_INVALID;
+        xd_fl = 0x02;
     }
+    xd_push(3, in->seq, rx_ack, xd_base0, xd_next0, flow.rx_next, xd_e1, xd_e2, xd_hist,
+            (u8)(xd_fl | (rewind ? 0x01 : 0) | (rx_ack != xd_next0 ? 0x08 : 0)), max_len);
     {
         u32 logical;
         u16 snap_w, snap_r, avail, got;
@@ -1504,6 +1609,7 @@ static void flush_rings(u8 bits)
         flow.rx_base = flow.rx_end;
         flow.rx_next = flow.rx_end;
         rx_dn_phys = RX_DN_IDX_INVALID;
+        xd_push(5, 0, 0, flow.rx_base, flow.rx_next, flow.rx_next, flow.e1, flow.e2, flow.hist, 0, 0);
     }
     if ((bits & SPI_FLUSH_ZERO) == SPI_FLUSH_ZERO) {
         /* 停掉还在跑的块。dma_hw_byte 在 SRAM，这里已经关中断。 */
@@ -1653,6 +1759,40 @@ static void on_ctrl(const spi_frame_t *in)
     if (sub == SPI_CTRL_INFO) {
         put_fw_info(b + 2);
         reply(SPI_CMD_CTRL, in->seq, b, 16);
+        return;
+    }
+    if (sub == SPI_CTRL_XFER_DIAG) {
+        u8 slot = 0;
+        u8 k;
+        u8 cnt = 0;
+        if (in->len >= 2)
+            slot = in->data[1];
+        b[0] = SPI_CTRL_XFER_DIAG;
+        b[1] = 0;
+        if (slot == 0xFF) {
+            sync_rx_end();
+            spi_put_be16(b + 2, xd_count);
+            spi_put_be16(b + 4, xd_total);
+            b[6] = xd_head;
+            b[7] = XD_SLOTS;
+            spi_put_be16(b + 8, flow.rx_base);
+            spi_put_be16(b + 10, flow.rx_next);
+            spi_put_be16(b + 12, flow.rx_end);
+            spi_put_be16(b + 14, flow.e1);
+            spi_put_be16(b + 16, flow.e2);
+            b[18] = flow.hist;
+            b[19] = 0;
+            spi_put_be16(b + 20, c_rewind);
+            reply(SPI_CMD_CTRL, in->seq, b, 22);
+            return;
+        }
+        for (k = 0; k < 2 && (u16)(slot + k) < xd_count; k++) {
+            u8 idx = (u8)((xd_head + XD_SLOTS - 1 - (slot + k)) % XD_SLOTS);
+            xd_fill(&xd[idx], b + 3 + k * 24);
+            cnt++;
+        }
+        b[2] = cnt;
+        reply(SPI_CMD_CTRL, in->seq, b, (u16)(3 + cnt * 24));
         return;
     }
     if (sub == SPI_CTRL_DN_DIAG) {

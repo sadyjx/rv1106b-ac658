@@ -76,6 +76,7 @@
 #define SPI_CTRL_INFO       7   /* 无副作用。git 短哈希、dirty、编译时间、协议版本、SRAM 余量 */
 #define SPI_CTRL_DN_DIAG    8   /* 只读。data[1]=槽 0..11 或 0xFF 摘要；回复 34B 见 port_pt */
 #define SPI_CTRL_OVF        9   /* 只读。data[1]=0xFF 丢字节分相，0xFE UART 分相，0..15 水位槽 */
+#define SPI_CTRL_XFER_DIAG  10  /* 只读。data[1]=起始槽 0=最新…，0xFF 摘要；一次回 2 条 x 24B，见 port_pt xd_fill */
 #define SPI_DN_DIAG_SLOTS   12
 #define SPI_DN_DIAG_RSP_LEN 34
 
