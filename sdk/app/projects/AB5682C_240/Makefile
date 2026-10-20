@@ -324,15 +324,18 @@ GUI_WRAP := $(if $(shell grep -E '^\#define[[:space:]]+GUI_EN[[:space:]]+0' conf
 $(BINDIR)/app.rv32: $(OBJS) $(OBJDIR)/ram.o
 	$(LD) -T $(OBJDIR)/ram.o --gc-sections $(GUI_WRAP) -Map $(BINDIR)/map.txt $(OBJS) $(LIBS) -o $@
 
+# ram.ld、app.xm 都 #include "config.h"。用 -MMD 记下头文件，改配置后重新预处理，
+# 免得留着旧的链接脚本。
 $(OBJDIR)/ram.o: ram.ld | $(PREBUILD_STAMP)
 	mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(INCLUDES) -E -P -x c -c $< -o $@
+	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -MT $@ -E -P -x c -c $< -o $@
 
 $(BINDIR)/appxm.o: $(BINDIR)/app.xm | $(PREBUILD_STAMP)
-	$(CC) $(CFLAGS) $(INCLUDES) -E -P -x c -c $< -o $@
+	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -MT $@ -E -P -x c -c $< -o $@
 
-$(PREBUILD_STAMP): $(BINDIR)/ui.xm $(BINDIR)/ui_external.xm $(BINDIR)/res.xm $(BINDIR)/xcfg.xm
-	mkdir -p $(OBJDIR)
+# ui.xm、ui_external.xm 也引用 config.h。git 不存空目录，loadresdir(ui_external) 要它存在。
+$(PREBUILD_STAMP): $(BINDIR)/ui.xm $(BINDIR)/ui_external.xm $(BINDIR)/res.xm $(BINDIR)/xcfg.xm config.h
+	mkdir -p $(OBJDIR) $(BINDIR)/ui_external
 	cd $(BINDIR) && $(XMAKER) -b ui.xm
 	cd $(BINDIR) && $(XMAKER) -b ui_external.xm
 	cd $(BINDIR) && $(XMAKER) -b res.xm
@@ -1254,11 +1257,11 @@ Output/obj/projects/AB5682C_240/port/port_ws2812.o: port/port_ws2812.c
 	mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
--include $(DEPS)
+-include $(DEPS) $(OBJDIR)/ram.d $(BINDIR)/appxm.d
 
 clean:
 	rm -rf $(OBJDIR)
 	rm -f $(BINDIR)/app.rv32 $(BINDIR)/app.bin $(BINDIR)/app.dcf $(BINDIR)/map.txt \
-		$(BINDIR)/appxm.o $(BINDIR)/res.bin $(BINDIR)/ui.bin $(BINDIR)/xcfg.bin \
+		$(BINDIR)/appxm.o $(BINDIR)/appxm.d $(BINDIR)/res.bin $(BINDIR)/ui.bin $(BINDIR)/xcfg.bin \
 		$(BINDIR)/ui_external.bin $(BINDIR)/app.xbf $(BINDIR)/res.h $(BINDIR)/ui.h \
 		$(BINDIR)/ui_external.h $(BINDIR)/xcfg.h

@@ -65,6 +65,25 @@ def load_elf_segments(path):
     return data, segs
 
 
+def orphan_alloc_sections(elf, script):
+    """ELF 里占地址、链接脚本却没写的段。孤立段由链接器随手放，可能落到 Flash 地址。"""
+    text = open(script, encoding="utf-8", errors="replace").read()
+    defined = set(re.findall(r"(?m)^\s*(\.[A-Za-z_][\w.]*)\b[^;=:\n]*:", text))
+    out = []
+    for line in run(["readelf", "-S", "-W", elf]).splitlines():
+        m = re.match(r"\s*\[\s*\d+\]\s+(.*)", line)
+        if not m:
+            continue
+        # Name Type Addr Off Size ES [Flg] Lk Inf Al，Flg 可以为空
+        parts = m.group(1).split()
+        if len(parts) not in (9, 10):
+            continue
+        flags = parts[6] if len(parts) == 10 else ""
+        if "A" in flags and parts[0] not in defined:
+            out.append((parts[0], parts[1], int(parts[2], 16), int(parts[4], 16)))
+    return out
+
+
 def vread(data, segs, addr, n):
     for va, off, size in segs:
         if va <= addr < va + size:
@@ -649,6 +668,7 @@ def main():
     ap.add_argument("--map", required=True)
     ap.add_argument("--objdir", required=True)
     ap.add_argument("--src", required=True)
+    ap.add_argument("--ld-script", help="预处理后的链接脚本，缺省 <objdir>/ram.o")
     args = ap.parse_args()
 
     by_name, by_obj, ranges = parse_map(args.map)
@@ -697,6 +717,15 @@ def main():
 
     errors = []
     warns = []
+
+    script = args.ld_script or os.path.join(args.objdir, "ram.o")
+    if os.path.exists(script):
+        for name, typ, addr, size in orphan_alloc_sections(args.elf, script):
+            errors.append(
+                "孤立段 %s (%s) @ 0x%08x size 0x%x：链接脚本没写，位置由链接器决定" % (name, typ, addr, size)
+            )
+    else:
+        print("WARN 找不到链接脚本 %s，跳过孤立段检查" % script)
 
     def walk(root, root_obj):
         seen = set()

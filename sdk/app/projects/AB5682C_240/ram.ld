@@ -267,9 +267,9 @@ SECTIONS
 #if BT_SCO_APP_DBG_EN
         *(.nr_buf*)
 #endif // BT_SCO_APP_DBG_EN
-#if BT_PBAP_EN || BT_MAP_EN
-    *(.pbap_buf*)
-#endif
+        // BT_PBAP_EN/BT_MAP_EN 关了，libbtstack 仍会链进 .pbap_buf（约 1.5KB）。
+        // 不收进 .bss 就成了孤立段（PROGBITS），被放进 Flash 区，地址随代码量变。
+        *(.pbap_buf*)
        __hr_start = .;
 
         __hr_3300_3605_start = .;
