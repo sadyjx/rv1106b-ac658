@@ -94,6 +94,8 @@ const u8* get_soft_key(void)
 //注意别跟 clib.h 的 tick_get()/tick_check_expire() 搞混, 那是另一套, 单位不明
 //(bsp_bt_ring.c 里 3500 标着"2.5S", 对不上), 实现在预编译库里也没法查, 所以不用它。
 //co_tick_get() 在 api_co_time.h 里写了两遍"ms 单位时间", 用这个; 符号确认在 libplatform.a 里。
+//但它是蓝牙时钟（28 位、312.5us 一跳），毫秒数在 83886080（约 23.3h）就回绕，不是 u32 的 49.7 天。
+//所以这里和 port/ 下都改用 port_pt.c 的 pt_ms()，把它接成单调的毫秒数。
 
 #if UART1_EN
 
@@ -114,7 +116,7 @@ static void app_loop(void)
 
     //tick 起点。如果只看到这一行、后面的 [HB] 再也不来, 说明 tick 根本没在动
     //(那是 bsp_sys.c 里 sys_set_tmr_enable(1, 1) 那条路的事, 不是这里逻辑的问题)。
-    tick_now = co_tick_get();
+    tick_now = pt_ms();
     hb_last  = tick_now;
     printf("[HB] tick start=%d\r\n", (int)tick_now);
 
@@ -170,10 +172,10 @@ static void app_loop(void)
         //5) 状态机走一步。发指令、超时、重试都在它自己肚子里, 它自己比 tick。
         pt_poll();
 
-        tick_now = co_tick_get();
+        tick_now = pt_ms();
 
         //6) 心跳。三个数一起打是为了实测两件事:
-        //     t    = co_tick_get() 的计数
+        //     t    = pt_ms() 的计数（co_tick_get 接成的单调毫秒数）
         //     dly  = delay_ms 认为过了多久
         //     diff = t - dly
         //   看串口助手的时间戳: 两条 [HB] 之间是不是 APP_HB_MS —— 是的话 tick 就是毫秒单位。

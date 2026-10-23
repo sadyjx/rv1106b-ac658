@@ -22,6 +22,9 @@
 void pt_init(void);
 void pt_note_decode(int dec);
 void pt_poll(void);
+/* 单调毫秒数、开机秒数，见 port_pt.c 里 pt_ms() 的注释。只在主循环里调，中断里不能调。 */
+u32  pt_ms(void);
+u32  pt_uptime_s(void);
 void pt_on_frame(const spi_frame_t *in);
 /* BLK_DN 整段在 SRAM。CS 上升沿快路和主循环 drain 都走这里，不要两处各写一份。 */
 void pt_fast_blk_dn(const spi_frame_t *in);

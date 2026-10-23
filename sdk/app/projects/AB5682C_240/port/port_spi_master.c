@@ -1,5 +1,6 @@
 #include "include.h"
 #include "port_spi_master.h"
+#include "port_pt.h"
 
 
 static u32 spi_last_spin;
@@ -125,7 +126,7 @@ void spi_master_test(void)
            (int)spi_tx_cmd[2], (int)spi_tx_cmd[3]);
 
     while (1) {
-        u32 t0 = co_tick_get();
+        u32 t0 = pt_ms();
         u8  rx[SPI_TX_CMD_LEN];
 
         spi_master_exchange_buf(spi_tx_cmd, rx, SPI_TX_CMD_LEN);
@@ -141,7 +142,7 @@ void spi_master_test(void)
 
         //按 tick 等够一轮。t0 是发之前取的, 所以周期是"上一轮开始"到"这一轮开始",
         //不会因为日志长短越漂越长。
-        while ((u32)(co_tick_get() - t0) < SPI_MASTER_FRAME_MS) {
+        while ((u32)(pt_ms() - t0) < SPI_MASTER_FRAME_MS) {
             WDT_CLR();
             delay_ms(1);
         }

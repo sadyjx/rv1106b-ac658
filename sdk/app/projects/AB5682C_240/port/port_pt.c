@@ -38,6 +38,45 @@ _Static_assert(PT_DN_BOUNCE < 8192, "dn_bounce eats the main stack");
 #define PT_DMA_START_MS 100
 #define PT_SPI_IDLE_MS  20
 #define PT_BAD_MAX      8
+
+/* 单调时基。co_tick_get() 用蓝牙时钟（28 位、312.5 us 一跳），返回的毫秒数在
+   2^28 x 0.3125 = 83886080 ms（约 23.3 h；这块板上 658 的钟慢约 7.7%，按真实时间约 25.2 h）
+   回绕到 0，不是 u32 的 49.7 天。直接拿它算 (u32)(now - t0)，回绕那一刻差值会变成接近 2^32
+   的数，超时全部误判；STATUS 的开机秒数也会归零，主机看到开机时长倒退就当 658 重启了、去复位它
+   （4G 断 10~15 s）。pt_ms() 把它接成单调的毫秒数：每次累加和上次读数的差，读数变小就当回绕，
+   补上 PT_TICK_WRAP_MS。结果是 u32，约 49.7 天才回绕，(u32) 减法在那里本来就对。
+   和 co_tick_get 一样在 Flash，只在主循环里调（中断里不能调，也不能并发调），
+   两次调用的间隔远小于 23 h。 */
+#define PT_TICK_WRAP_MS 83886080u
+static u32 tick_raw_last;
+static u32 tick_ms;
+static u32 tick_ms_wraps;   /* tick_ms 的 u32 回绕次数，只给开机秒数用 */
+
+u32 pt_ms(void)
+{
+    u32 raw = co_tick_get();
+    u32 d;
+    u32 next;
+
+    if (raw >= tick_raw_last)
+        d = raw - tick_raw_last;
+    else    /* 回绕。上次读数若已超过假定的回绕点，就只按 raw 算，最多少计这一小段。 */
+        d = raw + (tick_raw_last < PT_TICK_WRAP_MS ? PT_TICK_WRAP_MS - tick_raw_last : 0u);
+    tick_raw_last = raw;
+    next = tick_ms + d;
+    if (next < tick_ms)
+        tick_ms_wraps++;
+    tick_ms = next;
+    return next;
+}
+
+/* 开机秒数（STATUS 的 uptime_s）。用 64 位，不随 tick_ms 的 49.7 天回绕。 */
+u32 pt_uptime_s(void)
+{
+    u32 lo = pt_ms();
+    u64 ms = ((u64)tick_ms_wraps << 32) | lo;
+    return (u32)(ms / 1000u);
+}
 #define PT_HINT_DEF     256
 #define PT_UART_BUDGET  256
 #define PT_UART_IDLE_MS 8
@@ -287,7 +326,7 @@ static void tx_copy_wrap(const u8 *p, u16 n)
 #define PT_SPI_UART_DMA_CAP 1
 
 /* 溢出发生时 CPU 在哪。0 空闲，1 SPI DMA，2 抄环，3 CRC。
-   UART 中断里只加计数、抄游标，不调 co_tick_get（它在 Flash）。 */
+   UART 中断里只加计数、抄游标，不调 pt_ms（它和 co_tick_get 都在 Flash）。 */
 #define PT_PH_IDLE  0
 #define PT_PH_DMA   1
 #define PT_PH_COPY  2
@@ -893,7 +932,7 @@ static void on_status(const spi_frame_t *in)
     b[50] = PT_UART_SLICE;
     b[51] = PT_UART_SLICE_MAX;
     b[52] = c_uart_slices;
-    up = co_tick_get() / 1000;
+    up = pt_uptime_s();
     if (up > 0xFFFFFF)
         up = 0xFFFFFF;
     b[41] = (u8)(up >> 16);
@@ -1173,7 +1212,7 @@ static void finish_dma(void)
     if (exit == 0) {
         /* CS 还没按「先下降再上升」结束。没到总超时就继续等，避免提前拆掉 DMA。
            快路 GO 还没盖上时基时，旧的 dma_t0 不能拿来判这一块。 */
-        if (dma_t0_pend || !dma_on || (u32)(co_tick_get() - dma_t0) < PT_DMA_MS)
+        if (dma_t0_pend || !dma_on || (u32)(pt_ms() - dma_t0) < PT_DMA_MS)
             return;
         if (dma_t0_pend || !dma_on)
             return;
@@ -1280,7 +1319,7 @@ static void on_blk_up(const spi_frame_t *in)
         dma_hold = arm_len;
         dma_gen = ring_gen;
         dma_ptr = tx_bounce;
-        dma_t0 = co_tick_get();
+        dma_t0 = pt_ms();
         dma_t0_pend = 0;
         dma_kick(dma_ptr, dma_len, 1);
         return;
@@ -1331,7 +1370,7 @@ static void on_blk_up(const spi_frame_t *in)
         dma_hold = blen;
         dma_gen = ring_gen;
         dma_ptr = tx_bounce;
-        dma_t0 = co_tick_get();
+        dma_t0 = pt_ms();
         dma_t0_pend = 0;
         dma_kick(dma_ptr, dma_len, 1);
         return;
@@ -1410,7 +1449,7 @@ static void dn_err_off(u16 seq)
     dn_err(seq, b, 5);
 }
 
-/* CS 快路和 drain 共用。不能调用 Flash 上的 reply/err_code/spi_crc16/co_tick_get。 */
+/* CS 快路和 drain 共用。不能调用 Flash 上的 reply/err_code/spi_crc16/pt_ms。 */
 AT_SPI
 void pt_fast_blk_dn(const spi_frame_t *in)
 {
@@ -1450,7 +1489,7 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         dma_len = arm_len;
         dma_seq = in->seq;
         dma_dir = 2;
-        /* co_tick_get 在 Flash。先挡住用旧时基的超时，主循环再盖上 dma_t0。 */
+        /* pt_ms 在 Flash。先挡住用旧时基的超时，主循环再盖上 dma_t0。 */
         dma_t0_pend = 1;
 #if PT_BLK_DN_PAD
         dn_pad_mem[0] = 0xA5;
@@ -1965,7 +2004,7 @@ static void hs_send(const char *s)
     flow.rx_base = flow.rx_next = flow.rx_end = 0;
     rx_dn_phys = RX_DN_IDX_INVALID;
     uart1_send_str(s);
-    hs_at = co_tick_get();
+    hs_at = pt_ms();
     hs_ok = 0;
 }
 
@@ -1988,14 +2027,14 @@ static void modem_power_cycle(void)
     u32 t0;
 
     GPIOACLR = BIT(6);
-    t0 = co_tick_get();
-    while ((u32)(co_tick_get() - t0) < 800) {
+    t0 = pt_ms();
+    while ((u32)(pt_ms() - t0) < 800) {
         WDT_CLR();
     }
     GPIOASET = BIT(6);
     GPIOADIR &= ~BIT(6);
-    t0 = co_tick_get();
-    while ((u32)(co_tick_get() - t0) < 4000) {
+    t0 = pt_ms();
+    while ((u32)(pt_ms() - t0) < 4000) {
         WDT_CLR();
     }
 }
@@ -2006,11 +2045,11 @@ static void hs_give_up(void)
     c_hs_fail++;
     flags = (u8)(flags & (u8)~SPI_FL_MODEM_READY);
     modem_state = 4;
-    hs_at = co_tick_get();
+    hs_at = pt_ms();
     if (!modem_pwr_once && c_hs_fail >= 4) {
         modem_pwr_once = 1;
         modem_power_cycle();
-        hs_at = co_tick_get();
+        hs_at = pt_ms();
     }
 }
 
@@ -2054,7 +2093,7 @@ static void hs_ipr(u32 baud, u8 step)
 
 static void handshake(void)
 {
-    u32 now = co_tick_get();
+    u32 now = pt_ms();
     if (modem_state == 3)
         return;
     if (modem_state == 4) {
@@ -2123,7 +2162,7 @@ static void baud_job(void)
         return;
     if (hs_step == 10) {
         if (!pull_ok()) {
-            if ((u32)(co_tick_get() - hs_at) < 1500)
+            if ((u32)(pt_ms() - hs_at) < 1500)
                 return;
             hs_give_up();
             return;
@@ -2142,7 +2181,7 @@ static void baud_job(void)
             modem_state = 3;
             return;
         }
-        if ((u32)(co_tick_get() - hs_at) < 1500)
+        if ((u32)(pt_ms() - hs_at) < 1500)
             return;
         /* 本地 UART 已经切到 baud_target。确认 AT 的 OK 可能被主机 BLK_DN 抽走。
            这时再 hs_give_up 会从 115200 重握手，超时后退到 UART1_IPR_ALT，
@@ -2168,13 +2207,13 @@ static void uart_tx(void)
        没有帧就一直写，最多约 8ms，免得挡住 CS 超时和喂狗。 */
     pending = spi_slave_frame_pending();
     budget = pending ? PT_UART_BUDGET : PT_TX_CAP;
-    t0 = co_tick_get();
+    t0 = pt_ms();
     n = 0;
     while (tx_uart != tx_commit && n < budget) {
         if (!(UART1CON & BIT(8))) {
             if (!pending && spi_slave_frame_pending())
                 return;
-            if ((u32)(co_tick_get() - t0) >= PT_UART_IDLE_MS)
+            if ((u32)(pt_ms() - t0) >= PT_UART_IDLE_MS)
                 return;
             continue;
         }
@@ -2197,7 +2236,7 @@ void pt_init(void)
     flags = 0;
     modem_state = 0;
     uart_baud = 115200;
-    boot_at = co_tick_get();
+    boot_at = pt_ms();
     prev_st = SPI_BLK_ST_NONE;
     cs_hold = 0;
     cs_fired = 0;
@@ -2228,7 +2267,7 @@ static void watch_cs(void)
         cs_fired = 0;
         return;
     }
-    now = co_tick_get();
+    now = pt_ms();
     if (!cs_hold) {
         cs_hold = 1;
         cs_t0 = now;
@@ -2270,12 +2309,12 @@ void pt_poll(void)
         uart_poll_n += uart_rx_bytes - before;
     }
     if (fd_tick_pend) {
-        fd_tick = co_tick_get();
+        fd_tick = pt_ms();
         fd_tick_pend = 0;
         wl_push(fd_tick, fd_phase, 1);
     }
     if (fu_tick_pend) {
-        fu_tick = co_tick_get();
+        fu_tick = pt_ms();
         fu_tick_pend = 0;
         wl_push(fu_tick, fu_phase, 2);
     }
@@ -2287,22 +2326,22 @@ void pt_poll(void)
         if (uns > peak_unsent)
             peak_unsent = uns;
     }
-    now = co_tick_get();
+    now = pt_ms();
     if (modem_state == 3 && (wl_last == 0 || (u32)(now - wl_last) >= 20)) {
         wl_push(now, pt_phase, 0);
         wl_last = now;
     }
     if (dma_t0_pend) {
-        dma_t0 = co_tick_get();
+        dma_t0 = pt_ms();
         dma_t0_pend = 0;
     }
     watch_cs();
     dma_poll_cs();
     if (dma_on && !dma_started && !dma_t0_pend &&
-        (u32)(co_tick_get() - dma_t0) >= PT_DMA_START_MS)
+        (u32)(pt_ms() - dma_t0) >= PT_DMA_START_MS)
         dma_abort_not_started();
     finish_dma();
-    now = co_tick_get();
+    now = pt_ms();
     if (!SPI_CS_IS_HIGH()) {
         cs_idle_mark = 0;
     } else if (!cs_idle_mark) {

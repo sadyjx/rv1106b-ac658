@@ -147,7 +147,7 @@ void spi_slave_init(void)
    
     spi_slave_logged       = 0;
     spi_slave_taken        = 0;
-    spi_slave_log_idle_at  = co_tick_get();
+    spi_slave_log_idle_at  = pt_ms();
 
    
     SPI1CPND = BIT(16);                     //清掉可能挂着的旧 pending, 否则下面一开中断就立刻进一次
@@ -273,11 +273,11 @@ void spi_slave_log(void)
                 (int)spi_slave_ring_drop, (int)spi_slave_realign_skip);
 
         //刚有帧, "还在等"那句的时刻往后推 —— 这样它是"距上一帧多久", 不是"距开机多久"。
-        spi_slave_log_idle_at = co_tick_get();
+        spi_slave_log_idle_at = pt_ms();
     }
    
-    else if ((u32)(co_tick_get() - spi_slave_log_idle_at) >= SPI_SLAVE_IDLE_MS) {
-        //+= 而不是 =co_tick_get(): 按整周期推进, 提示的时刻才不会随循环快慢一路往后漂。
+    else if ((u32)(pt_ms() - spi_slave_log_idle_at) >= SPI_SLAVE_IDLE_MS) {
+        //+= 而不是 =pt_ms(): 按整周期推进, 提示的时刻才不会随循环快慢一路往后漂。
         spi_slave_log_idle_at += SPI_SLAVE_IDLE_MS;
         APP_LOG("[SLAVE] (waiting %dms, no frame) tot=%d byt=%d cs=%d csL=%d drop=%d\r\n",
                 SPI_SLAVE_IDLE_MS, (int)spi_slave_frame_cnt,
@@ -1170,7 +1170,7 @@ void spi_slave_log(void)
        只留解码失败（cmd=0，短帧/CRC/格式）和错误应答（0xFF / err!=0）。 */
     if (cmd != 0 && cmd != SPI_CMD_ERR && err == 0)
         return;
-    now = co_tick_get();
+    now = pt_ms();
     if (have && cmd == last_cmd && seq == last_seq && len == last_len && err == last_err &&
         (u32)(now - last_ms) < 1000) {
         if (skip != 0xFFFF)
