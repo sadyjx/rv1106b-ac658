@@ -19,6 +19,15 @@
 #define PT_BUILD_UNIX 0
 #endif
 
+/* SoftAP→4G 白名单代传仍走这一条 SPI↔UART 字节管。
+   0：量产路径。
+   1：预留。与 0 同一条数据路径，不解析 MIP/MQTT/HTTP，不分配 connect_id，不改 UART 寄存器。
+   连接数、与 MQTT/HTTP 抢 UART、缓冲上限都未定，不要在这里写死。
+   说明见 docs/softap-4g-whitelist-proxy.md。 */
+#ifndef PT_SOFTAP_PROXY
+#define PT_SOFTAP_PROXY 0
+#endif
+
 void pt_init(void);
 void pt_note_decode(int dec);
 void pt_poll(void);

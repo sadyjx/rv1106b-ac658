@@ -23,6 +23,9 @@ _Static_assert(PT_RX_CAP < PT_RX_SIZE, "leave one byte so occupancy never reache
 #define PT_DN_BOUNCE    4224
 _Static_assert(PT_DN_BOUNCE > 4096, "dn_bounce must cover one 4096 MIPRD");
 _Static_assert(PT_DN_BOUNCE < 8192, "dn_bounce eats the main stack");
+/* 1 也是同一条字节管。代传参数未定，见 docs/softap-4g-whitelist-proxy.md。 */
+_Static_assert(PT_SOFTAP_PROXY == 0 || PT_SOFTAP_PROXY == 1,
+               "PT_SOFTAP_PROXY is 0 (ship) or 1 (reserved, same byte pipe)");
 /* 上行环 16KB。SRAM 余量是主栈（约 0xF64），再加大 BSS 会吃栈。
    环放 .disp（显示 RAM，CPU 可读写）。SPI1 只有一个 DMA 地址，
    主机一次 CS 把整块打完，不能在主循环里再踢第二段 DMA，所以
@@ -2204,7 +2207,11 @@ static void uart_tx(void)
     if (tx_uart == tx_commit)
         return;
     /* UART1 没有 TX DMA。有控制帧等着时先写一段再回去组回复；
-       没有帧就一直写，最多约 8ms，免得挡住 CS 超时和喂狗。 */
+       没有帧就一直写，最多约 8ms，免得挡住 CS 超时和喂狗。
+       TODO(softap-proxy): MQTT、HTTP 和多路 MIP connect_id 共用这一条 UART。
+       固件不区分会话，也不进入模组数据透传。预算仍是下面的 PT_UART_BUDGET / 整环。
+       连接数和缓冲上限待定，PT_SOFTAP_PROXY 打开后也不改这里。
+       见 docs/softap-4g-whitelist-proxy.md。 */
     pending = spi_slave_frame_pending();
     budget = pending ? PT_UART_BUDGET : PT_TX_CAP;
     t0 = pt_ms();
