@@ -102,6 +102,14 @@ static volatile u16 rx_w;
 static volatile u16 rx_r;
 /* finish_dma emit 后的下一字节物理下标；ARM 优先用它，避免 rx_base/rx_r 与 rx_next 短暂错位。 */
 static u16 rx_dn_phys = RX_DN_IDX_INVALID;
+/* 这一块 ARM 已经按 dn_arm_off/dn_arm_pos 抄进 dn_bounce。GO 之前和 DMA 期间
+   XFER 不能再把这段从环里发出去，否则 finish 按 dma_len 再提交会跳过缝。 */
+static u8  dn_armed;
+static u8  dn_arm_valid;
+static u16 dn_arm_pos;
+static u16 dn_arm_off;
+static u8  dn_arm_wait;
+static u32 dn_arm_t0;
 /* BLK_DN 诊断环（仅记录，不改数据路径）。 */
 typedef struct {
     u16 rx_r;
@@ -479,7 +487,10 @@ static u16 dn_unread(u32 pos, u16 snap_w, u16 snap_r)
 }
 
 /* 一片 16 字节，和 UART FIFO 一样长。片间排干，排干时相位是空闲。
-   下标碰到快照写指针就停。抄的过程里新进来的字节留给下一块。 */
+   下标碰到快照写指针就停。抄的过程里新进来的字节留给下一块。
+   ARM 在 SPI FIQ 里跑，UART IRQ 进不来。保持寄存器/FIFO 要在每个字节之后排，
+   否则一次长 MIPRD 跨多块 BLK_DN 时，缝上丢掉的几十个字节会把后面的
+   CRLF OK CRLF / +MIPURC 提前挤进声明长度。主机 CRC 对的是 bounce，缺口在抄环时已经在。 */
 AT_SPI
 static u16 dn_copy_slice(u8 *dst, u32 pos, u16 n, u16 snap_w, u16 snap_r)
 {
@@ -497,6 +508,7 @@ static u16 dn_copy_slice(u8 *dst, u32 pos, u16 n, u16 snap_w, u16 snap_r)
         if ((u16)(at - snap_r) >= (u16)(snap_w - snap_r))
             break;
         dst[i] = rx_mem[(pos + i) & PT_RX_MASK];
+        (void)uart1_poll_rx_cap(1);
     }
     pt_phase = PT_PH_IDLE;
     spi_uart_drain_slices(1);
@@ -569,11 +581,19 @@ static u32 rx_idx_u32(u16 stream_off)
 }
 
 AT_SPI
+AT_SPI
+static void dn_arm_clear(void)
+{
+    dn_armed = 0;
+    dn_arm_valid = 0;
+    dn_arm_wait = 0;
+}
+
 static void rx_drop_prefix(u16 old_base)
 {
     u16 n = (u16)(flow.rx_base - old_base);
-    if (n)
-        rx_dn_phys = RX_DN_IDX_INVALID;
+    /* 释放前缀只移动 rx_r。下一块要发的物理下标不变，不能把 rx_dn_phys 清掉，
+       否则下一次 ARM 会按可能已经超前的逻辑游标重算，把缝上的字节跳过。 */
     rx_r = (u16)(rx_r + n);
 }
 
@@ -849,6 +869,33 @@ static void on_xfer(const spi_frame_t *in)
     xd_e1    = flow.e1;
     xd_e2    = flow.e2;
     xd_hist  = flow.hist;
+    /* 下行块从 ARM 抄进 bounce 到 finish_dma 提交，这段字节只走 DMA。
+       中间插进来的 XFER 再 emit 一次的话，finish 按 dma_len 从新的 rx_next
+       往前加，缝上的字节不会出现在任何一块里，MIPRD 声明长度里就会见到 OK/URC。 */
+    if (dn_armed || (dma_on && dma_dir == 2)) {
+        u8 out[SPI_XFER_RX_HDR];
+        u16 unsent;
+
+        if (!dma_on) {
+            spi_flow_tx_plan(&flow, tx_off, dlen, tx_free(), &skip, &take, &is_short);
+            if (take)
+                tx_put(pl + skip, take);
+            spi_flow_tx_commit(&flow, take);
+        } else if (dlen) {
+            is_short = 1;
+        }
+        sync_rx_end();
+        unsent = spi_flow_rx_unsent(&flow);
+        out[0] = xfer_flags();
+        if (is_short)
+            out[0] = (u8)(out[0] | SPI_FL_TX_SHORT);
+        spi_put_be16(out + 1, flow.tx_expect);
+        spi_put_be16(out + 3, flow.rx_next);
+        spi_put_be16(out + 5, unsent);
+        xd_push(1, in->seq, rx_ack, xd_base0, xd_next0, flow.rx_next, xd_e1, xd_e2, xd_hist, 0, 0);
+        reply(SPI_CMD_XFER, in->seq, out, SPI_XFER_RX_HDR);
+        return;
+    }
     {
         u16 old_base = flow.rx_base;
         if (spi_flow_rx_ack(&flow, rx_ack, &rewind) != 0) {
@@ -1198,6 +1245,7 @@ static void finish_abort(void)
         c_blk_abort++;
     dma_hold = 0;
     armed = 0;
+    dn_arm_clear();
     err_code(dma_seq, SPI_ERR_BLK);
 }
 
@@ -1255,15 +1303,22 @@ static void finish_dma(void)
         return;
     }
     {
-        u16 start = flow.rx_next;
+        u16 start;
+
+        if (dn_arm_valid)
+            flow.rx_next = spi_dn_commit_off(flow.rx_base, flow.rx_next, dn_arm_off);
+        start = flow.rx_next;
         dn_diag_note_emit(start, dma_len);
         spi_flow_rx_emit(&flow, dma_len, 1);
         sync_rx_end();
         xd_push(4, dma_seq, 0, flow.rx_base, start, flow.rx_next, flow.e1, flow.e2, flow.hist, 0x10, dma_len);
-        if (rx_dn_phys == RX_DN_IDX_INVALID)
+        if (dn_arm_valid)
+            rx_dn_phys = (u16)(dn_arm_pos + dma_len);
+        else if (rx_dn_phys == RX_DN_IDX_INVALID)
             rx_dn_phys = (u16)(rx_idx_u32(start) + dma_len);
         else
             rx_dn_phys = (u16)(rx_dn_phys + dma_len);
+        dn_arm_clear();
     }
     {
         u8 b[7];
@@ -1582,9 +1637,28 @@ void pt_fast_blk_dn(const spi_frame_t *in)
         flow.rx_end = (u16)(flow.rx_base + (u16)(snap_w - snap_r));
         GLOBAL_INT_RESTORE();
         logical = (u32)snap_r + (u32)(u16)(flow.rx_next - flow.rx_base);
-        /* 低 15 位相同不算同一下标：差 32768 会从上一圈起抄。比较用完整 u16。 */
-        if (rx_dn_phys != RX_DN_IDX_INVALID && rx_dn_phys != (u16)logical)
-            rx_dn_phys = RX_DN_IDX_INVALID;
+        /* 低 15 位相同不算同一下标：差 32768 会从上一圈起抄。比较用完整 u16。
+           物理游标落在窗口里、并且比逻辑游标更靠读指针时，逻辑游标已经跳过缝。
+           只在拉回后仍 >= rx_base 时重发这段，避免把 OK/URC 当成上一块的正文。 */
+        if (rx_dn_phys != RX_DN_IDX_INVALID && rx_dn_phys != (u16)logical) {
+            u16 span = (u16)(snap_w - snap_r);
+            u16 dp = (u16)(rx_dn_phys - snap_r);
+            u16 dl = (u16)((u16)logical - snap_r);
+            u16 gap = (u16)(dl - dp);
+            u16 back;
+
+            if (dp <= span && dl <= span && dp < dl && gap <= 96) {
+                back = (u16)(flow.rx_next - gap);
+                if ((int16_t)(back - flow.rx_base) >= 0) {
+                    spi_flow_rx_restart(&flow, back);
+                    logical = (u32)snap_r + (u32)(u16)(flow.rx_next - flow.rx_base);
+                } else {
+                    rx_dn_phys = RX_DN_IDX_INVALID;
+                }
+            } else {
+                rx_dn_phys = RX_DN_IDX_INVALID;
+            }
+        }
         pos = (rx_dn_phys != RX_DN_IDX_INVALID) ? (u32)rx_dn_phys : logical;
         blen = spi_flow_rx_unsent(&flow);
         if (blen > max_len)
@@ -1626,6 +1700,11 @@ void pt_fast_blk_dn(const spi_frame_t *in)
     armed = 1;
     arm_id = id;
     arm_len = blen;
+    dn_armed = 1;
+    dn_arm_valid = 1;
+    dn_arm_pos = (u16)pos;
+    dn_arm_off = flow.rx_next;
+    dn_arm_wait = 0;
     pt_phase = PT_PH_IDLE;
     dn_diag_push_arm(rx_ack, pos, blen, arm_crc);
     b[0] = SPI_BLK_PHASE_ARM;
@@ -1652,6 +1731,7 @@ static void flush_rings(u8 bits)
         flow.rx_base = flow.rx_end;
         flow.rx_next = flow.rx_end;
         rx_dn_phys = RX_DN_IDX_INVALID;
+        dn_arm_clear();
         xd_push(5, 0, 0, flow.rx_base, flow.rx_next, flow.rx_next, flow.e1, flow.e2, flow.hist, 0, 0);
     }
     if ((bits & SPI_FLUSH_ZERO) == SPI_FLUSH_ZERO) {
@@ -1681,6 +1761,7 @@ static void flush_rings(u8 bits)
         flow.rx_next = 0;
         flow.rx_end = 0;
         rx_dn_phys = RX_DN_IDX_INVALID;
+        dn_arm_clear();
         flow.e1 = 0;
         flow.e2 = 0;
         flow.hist = 0;
@@ -2314,6 +2395,28 @@ void pt_poll(void)
             (void)uart1_poll_rx_cap(4);
 #endif
         uart_poll_n += uart_rx_bytes - before;
+    }
+    /* 下行 DMA 突发期间 SPI FIQ 可能占满 CPU，UART IRQ 排不进 16 字节 FIFO。
+       主循环能跑到这里就把 FIFO 搬进环，避免这一块和下一块之间缺字节。 */
+    if (dma_on && dma_dir == 2) {
+        u8 k;
+        for (k = 0; k < 4; k++) {
+            if (!uart1_poll_rx_cap(PT_UART_SLICE))
+                break;
+        }
+    }
+    if (dn_armed && !dma_on) {
+        if (!dn_arm_wait) {
+            dn_arm_wait = 1;
+            dn_arm_t0 = pt_ms();
+        } else if ((u32)(pt_ms() - dn_arm_t0) >= 150) {
+            /* GO 没来。放开 XFER，主机可以重新 ARM。 */
+            armed = 0;
+            arm_len = 0;
+            dn_arm_clear();
+        }
+    } else if (dma_on) {
+        dn_arm_wait = 0;
     }
     if (fd_tick_pend) {
         fd_tick = pt_ms();

@@ -155,6 +155,12 @@ void spi_flow_rx_restart(spi_flow_t *f, uint16_t at);
 void spi_flow_rx_emit(spi_flow_t *f, uint16_t n, int note);
 void spi_flow_rx_produce(spi_flow_t *f, uint16_t n);
 uint16_t spi_flow_rx_unsent(const spi_flow_t *f);
+/* BLK_DN DMA 发出去的是 ARM 时抄下的那一段，起点是 arm_off。
+   这段发出之前若有人把 rx_next 推过 arm_off，按当前 rx_next 再加 dma_len
+   会跳过缝上的字节，下一块把 OK/URC 抄进上一帧声明的长度里。
+   arm_off 仍在 [rx_base, rx_next] 上就把提交点拉回 arm_off；已经落到
+   rx_base 前面的字节不往回揭。 */
+uint16_t spi_dn_commit_off(uint16_t rx_base, uint16_t rx_next, uint16_t arm_off);
 uint16_t spi_blk_dn_dma_len(uint16_t blen);
 uint16_t spi_flow_rx_used(const spi_flow_t *f);
 

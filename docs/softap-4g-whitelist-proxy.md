@@ -62,6 +62,7 @@
 - 模组非透传下单次 `MIPSEND` / `MIPRD` 的长度，以及 URC 会不会插在命令应答中间：待查手册。658 不解析，也不在本文件里写指令格式。
 - RTS/CTS 是否接到 658：`docs/passthrough_protocol.md` §10.3 记为未确认。未确认前不开硬件流控。
 - `PT_UART_DRAIN_MAX`、BLK_DN 与 XFER 的优先级要不要在多连接下调整：待板上数据。
+- 一次长 UART 应答拆成多次 `BLK_DN` 时，ARM 抄环到 `finish_dma` 提交之间不允许 XFER 再把这段发走；提交点锁在抄环时的偏移。抄环在 FIQ 里按字节排 UART，下行 DMA 期间主循环也排 FIFO。避免缝上丢字节后把 `\r\nOK\r\n` / `+MIPURC` 挤进上一帧声明长度。
 
 ## 本分支占位
 
@@ -69,7 +70,7 @@
 
 ## 未做
 
-- 不改数据路径，不改 AT 表，不改寄存器。
+- 不改 AT 表，不改寄存器。下行跨块连续性见上一节，其余数据路径不动。
 - 不做多会话队列，不在固件里实现 MIP。
 - 主机 SoftAP / 白名单 / MIP 编排不在本仓。
 - 未改 `docs/passthrough_protocol.md` 里过时的环大小。

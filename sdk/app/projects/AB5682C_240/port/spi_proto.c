@@ -389,6 +389,14 @@ uint16_t spi_flow_rx_unsent(const spi_flow_t *f)
     return (uint16_t)(f->rx_end - f->rx_next);
 }
 
+SPI_SRAM_FN
+uint16_t spi_dn_commit_off(uint16_t rx_base, uint16_t rx_next, uint16_t arm_off)
+{
+    if ((int16_t)(rx_next - arm_off) > 0 && (int16_t)(arm_off - rx_base) >= 0)
+        return arm_off;
+    return rx_next;
+}
+
 /* 长度不是 32 的倍数时，只 DMA 对齐前缀，余数留到下次。
    余数 31 整段都不能 DMA，含 blen==31：06ef64a6 上这块在偏移 7 丢掉后面的文件字节。
    31 拆成 16+15。16 与 15 都不是余数 31，同一次里 17/19 是齐的。不要收成 0。 */

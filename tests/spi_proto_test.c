@@ -149,6 +149,16 @@ static void test_rx_tail_stall(void)
     expect(spi_flow_rx_ack(&f, 20, &rewind) == 0 && rewind == 2, "tail: ack 20 repeated");
 }
 
+static void test_dn_commit_off(void)
+{
+    expect(spi_dn_commit_off(0, 2016, 2016) == 2016, "commit stays when cursor matches the copy");
+    expect(spi_dn_commit_off(0, 2063, 2016) == 2016, "commit pulls back over an intervening emit");
+    expect(spi_dn_commit_off(2016, 2063, 0) == 2063, "commit does not rewind behind rx_base");
+    expect(spi_dn_commit_off(0, 2000, 2016) == 2000, "commit does not jump forward of rx_next");
+    expect(spi_dn_commit_off(65500, 30, 10) == 10, "commit wraps and still prefers the copy origin");
+    expect(spi_dn_commit_off(20, 30, 65500) == 30, "commit refuses an origin behind the base across wrap");
+}
+
 static void test_blk_dn_dma_len(void)
 {
     expect(spi_blk_dn_dma_len(2047) == 2016, "2047 drops the partial tail");
@@ -264,6 +274,7 @@ int main(void)
     test_tx_plan();
     test_rx_rewind();
     test_rx_tail_stall();
+    test_dn_commit_off();
     test_blk_dn_dma_len();
     test_blk_window();
     test_session_dedup();
